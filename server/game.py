@@ -1,0 +1,466 @@
+"""Rules and simulation for 線上紅綠燈 (online red-light tag).
+
+The server owns every rule here; clients only predict their own movement.
+Distances are world units: the arena is `side` x `side` with (0, 0) at the top-left.
+"""
+import math
+import random
+import struct
+
+from protocol import (F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED,
+                      S_AMMO, S_ITEM, S_SETPOS, S_SNAP, S_START)
+
+TICK_HZ = 60
+DT = 1.0 / TICK_HZ
+GAME_SECONDS = 180          # spec 2.7 (the mockups show 05:00; the written spec wins)
+BASE_SIDE = 1000.0          # arena side with 4 players
+UNIT_SPEED = 220.0          # world units per second for a speed value of 1.0
+PLAYER_R = 24.0
+BOOST_SIZE = 1.3            # spec 2.5: +30% size while boosted
+ITEM_R = 20.0
+BULLET_R = 9.0
+BULLET_HOMING = 0.5         # spec 2.6: seconds of target tracking
+BULLET_SPLIT_DELAY = 0.03   # spec 2.6: ghost bullets split after this
+BULLET_LIFE = 4.0
+MAX_ITEMS = 8               # not in the spec; keeps the map from filling up
+MIN_PLAYERS = 4
+MAX_PLAYERS = 32
+ITEM_SPEED, ITEM_AMMO = 0, 1
+
+# Walls as rounded rectangles in arena fractions: (cx, cy, half_w, half_h, round_r).
+# Traced from Layout_Sample5.png. Keep in sync with WALLS_REL in client/game.js.
+WALLS_REL = [
+    (0.500, 0.194, 0.080, 0.000, 0.027),  # top bar
+    (0.500, 0.806, 0.080, 0.000, 0.027),  # bottom bar
+    (0.194, 0.500, 0.000, 0.080, 0.027),  # left bar
+    (0.806, 0.500, 0.000, 0.080, 0.027),  # right bar
+    (0.500, 0.500, 0.027, 0.027, 0.027),  # centre block
+]
+
+# (K = base-speed bias, L = item bias) per player count, copied from 遊戲數據.xlsx.
+# 17-21 and the "22+" row all use (1.03, 2.0).
+_SHEET_KL = {
+    4: (1.2501, 4.0), 5: (1.2501, 2.3), 6: (1.06, 2.0), 7: (1.06, 1.8), 8: (1.03, 1.6),
+    9: (1.03, 1.5), 10: (1.06, 2.0), 11: (1.03, 2.0), 12: (1.03, 1.9), 13: (1.03, 1.85),
+    14: (1.03, 1.8), 15: (1.03, 1.75), 16: (1.06, 2.0),
+}
+
+
+def balance(n):
+    """Speeds and durations for n players, using the spreadsheet's formulas."""
+    k, l = _SHEET_KL.get(n, (1.03, 2.0))
+    human_boost_speed = 1 + 2.1 / (1 + 4 / l) + (k - 1)
+    ghost_boost_speed = 1 + 1.4 / l
+    human_freeze = 1 + 2 / l
+    ghost_freeze = 6 / (1 + 4 / l)
+    return {
+        "human_speed": k,
+        "ghost_speed": 1.0,
+        "human_freeze": human_freeze,
+        "ghost_freeze": ghost_freeze,
+        "human_boost_speed": human_boost_speed,
+        "human_boost_time": human_freeze / (human_boost_speed - 1) * k * ((6 + l) / 8),
+        "ghost_boost_speed": ghost_boost_speed,
+        "ghost_boost_time": ghost_freeze / (ghost_boost_speed - 1),
+    }
+
+
+def ghost_count(n):
+    return 1 + max(0, n - 3) // 6           # spec 2.2
+
+
+def arena_side(n):
+    return BASE_SIDE * math.sqrt(1 + 0.2 * max(0, n - 4))   # spec 2.12: +20% area per extra player
+
+
+def scaled_walls(side):
+    return [tuple(v * side for v in w) for w in WALLS_REL]
+
+
+def push_out(x, y, r, walls, side):
+    """Move a circle out of every wall and back inside the arena."""
+    for cx, cy, hx, hy, rr in walls:
+        qx = min(max(x, cx - hx), cx + hx)
+        qy = min(max(y, cy - hy), cy + hy)
+        dx, dy = x - qx, y - qy
+        m = r + rr
+        d2 = dx * dx + dy * dy
+        if d2 >= m * m:
+            continue
+        if d2 > 1e-12:
+            d = math.sqrt(d2)
+            x, y = qx + dx / d * m, qy + dy / d * m
+        elif hx - abs(x - cx) < hy - abs(y - cy):   # centre inside the core: leave along the shallow axis
+            x = cx + math.copysign(hx + m, x - cx)
+        else:
+            y = cy + math.copysign(hy + m, y - cy)
+    return min(max(x, r), side - r), min(max(y, r), side - r)
+
+
+def hits_wall(x, y, r, walls):
+    for cx, cy, hx, hy, rr in walls:
+        dx = x - min(max(x, cx - hx), cx + hx)
+        dy = y - min(max(y, cy - hy), cy + hy)
+        if dx * dx + dy * dy < (r + rr) ** 2:
+            return True
+    return False
+
+
+def _split(k, m):
+    return [k // m + (1 if i < k % m else 0) for i in range(m)]
+
+
+class Player:
+    def __init__(self, pid, name):
+        self.id = pid
+        self.name = name
+        self.ghost = False
+        self.alive = True
+        self.red = False
+        self.frozen_until = 0.0
+        self.boost_until = 0.0
+        self.ammo = 0
+        self.x = self.y = 0.0
+        self.face = (0.0, -1.0)
+        self.allow = 0.0          # movement budget (world units) for validating client positions
+        self.sent = None          # last (flags, qx, qy) broadcast, for delta snapshots
+        self.corrected_at = -1.0
+
+
+class Bullet:
+    def __init__(self, bid, ghost, x, y, vx, vy, target, home_until, die_at):
+        self.id = bid
+        self.ghost = ghost
+        self.x, self.y, self.vx, self.vy = x, y, vx, vy
+        self.target = target
+        self.home_until = home_until
+        self.die_at = die_at
+        self.split = 0
+        self.split_at = 0.0
+
+
+class Game:
+    def __init__(self, members, rng=random):
+        """members: list of (player id, name)."""
+        n = len(members)
+        self.rng = rng
+        self.bal = balance(n)
+        self.side = arena_side(n)
+        self.walls = scaled_walls(self.side)
+        self.players = {pid: Player(pid, name) for pid, name in members}
+        for pid in rng.sample(list(self.players), ghost_count(n)):
+            self.players[pid].ghost = True
+        self._spawn_players()
+        self.item_rate = max(1.0, 1 + (n - 8) / 8)   # spec 2.11
+        self.bullet_speed = 2 * self.bal["human_speed"] * UNIT_SPEED
+        self.t = 0.0
+        self.items = {}           # id -> (type, x, y)
+        self.bullets = []
+        self._item_id = 0
+        self._bullet_id = 0
+        self._had_bullets = False
+        self.next_speed = self._period(12, 15)
+        self.next_ammo = self._period(6, 8)
+        self.out = []             # (player id or None for everyone, payload) waiting to be sent
+        self.winner = None        # 1 = ghosts, 0 = humans
+
+    # ---- helpers -------------------------------------------------------------------------
+
+    def q(self, v):
+        return max(0, min(65535, round(v / self.side * 65535)))
+
+    def unq(self, v):
+        return v / 65535 * self.side
+
+    def boosted(self, p):
+        return p.boost_until > self.t
+
+    def frozen(self, p):
+        return p.frozen_until > self.t
+
+    def radius(self, p):
+        return PLAYER_R * (BOOST_SIZE if self.boosted(p) else 1)
+
+    def speed(self, p, grace=0.0):
+        """grace: keep counting a boost that ended this many seconds ago (the client hears late)."""
+        b = self.bal
+        if p.boost_until + grace > self.t:
+            v = b["ghost_boost_speed"] if p.ghost else b["human_boost_speed"]
+        else:
+            v = b["ghost_speed"] if p.ghost else b["human_speed"]
+        return v * UNIT_SPEED
+
+    def flags(self, p):
+        return ((F_GHOST if p.ghost else 0) | (F_ALIVE if p.alive else 0) | (F_RED if p.red else 0)
+                | (F_FROZEN if self.frozen(p) else 0) | (F_BOOST if self.boosted(p) else 0))
+
+    def _touching(self, a, b):
+        r = self.radius(a) + self.radius(b)
+        return (a.x - b.x) ** 2 + (a.y - b.y) ** 2 < r * r
+
+    def _period(self, lo, hi):
+        p = self.rng.uniform(lo, hi)
+        if GAME_SECONDS - self.t <= 60:   # spec 2.7: last minute spawns 30% faster
+            p *= 0.7
+        return self.t + p / self.item_rate
+
+    def _correct(self, p, force=False):
+        """Tell a client where the server thinks it is (rate-limited unless forced)."""
+        if force or self.t - p.corrected_at >= 0.1:
+            p.corrected_at = self.t
+            self.out.append((p.id, struct.pack("<BHH", S_SETPOS, self.q(p.x), self.q(p.y))))
+
+    def _spawn_players(self):
+        """Spec 2.4: corners never mix teams, ghosts use at most 2 corners, counts stay balanced."""
+        ghosts = [p for p in self.players.values() if p.ghost]
+        humans = [p for p in self.players.values() if not p.ghost]
+        self.rng.shuffle(ghosts)
+        self.rng.shuffle(humans)
+        options = []
+        for gc in (1, 2):
+            if gc <= len(ghosts):
+                counts = _split(len(ghosts), gc) + _split(len(humans), 4 - gc)
+                options.append((max(counts) - min(counts), self.rng.random(), gc))
+        gc = min(options)[2]
+        groups = [ghosts[i::gc] for i in range(gc)] + [humans[i::4 - gc] for i in range(4 - gc)]
+        corners = [0, 1, 2, 3]
+        self.rng.shuffle(corners)
+        margin = 0.075 * self.side
+        step = 2.6 * PLAYER_R
+        for corner, group in zip(corners, groups):
+            ix = 1 if corner & 1 == 0 else -1
+            iy = 1 if corner & 2 == 0 else -1
+            bx = margin if ix > 0 else self.side - margin
+            by = margin if iy > 0 else self.side - margin
+            for i, p in enumerate(group):
+                p.x = bx + ix * (i % 3) * step
+                p.y = by + iy * (i // 3) * step
+                p.face = (ix * 0.7071, iy * 0.7071)
+
+    # ---- client actions ------------------------------------------------------------------
+
+    def move(self, pid, x, y):
+        p = self.players.get(pid)
+        if p is None:
+            return
+        if not p.alive or p.red or self.frozen(p):
+            self._correct(p)
+            return
+        dx, dy = x - p.x, y - p.y
+        dist = math.hypot(dx, dy)
+        if dist < 1e-3:
+            return
+        p.face = (dx / dist, dy / dist)
+        ok = dist <= p.allow + 0.5
+        if not ok:   # faster than allowed: only move as far as the budget allows
+            dx, dy = p.face[0] * p.allow, p.face[1] * p.allow
+        p.allow = max(0.0, p.allow - dist)
+        steps = int(math.hypot(dx, dy) / PLAYER_R) + 1   # sub-steps so a burst can't tunnel through a wall
+        r = PLAYER_R   # base size: a client that hasn't heard about its boost yet must not be corrected
+        nx, ny = p.x, p.y
+        for _ in range(steps):
+            nx, ny = push_out(nx + dx / steps, ny + dy / steps, r, self.walls, self.side)
+        p.x, p.y = nx, ny
+        if not ok or abs(nx - x) > 1 or abs(ny - y) > 1:
+            self._correct(p)
+
+    def red_light(self, pid):
+        p = self.players.get(pid)
+        if p and not p.ghost and p.alive and not p.red:
+            p.red = True
+
+    def shoot(self, pid):
+        p = self.players.get(pid)
+        if p is None or not p.alive or p.ammo <= 0:
+            return
+        p.ammo -= 1
+        self.out.append((p.id, struct.pack("<BB", S_AMMO, p.ammo)))
+        targets = self._targets(p.ghost, p.x, p.y)
+        vx, vy = p.face
+        if targets:
+            vx, vy = self._dir_to(p.x, p.y, targets[0])
+        b = self._new_bullet(p.ghost, p.x, p.y, vx, vy, targets[0].id if targets else None)
+        if p.ghost:
+            humans = sum(1 for h in self.players.values() if not h.ghost and h.alive)
+            ghosts = sum(1 for g in self.players.values() if g.ghost and g.alive)
+            b.split = 4 if humans >= 5 * ghosts else 3
+            b.split_at = self.t + BULLET_SPLIT_DELAY
+        self.bullets.append(b)
+
+    def remove(self, pid):
+        self.players.pop(pid, None)
+
+    # ---- bullets -------------------------------------------------------------------------
+
+    def _targets(self, shooter_ghost, x, y):
+        """Enemies that can be locked on (alive, not in red light), nearest first."""
+        enemies = [p for p in self.players.values() if p.ghost != shooter_ghost and p.alive and not p.red]
+        enemies.sort(key=lambda p: (p.x - x) ** 2 + (p.y - y) ** 2)
+        return enemies
+
+    @staticmethod
+    def _dir_to(x, y, p):
+        dx, dy = p.x - x, p.y - y
+        d = math.hypot(dx, dy) or 1.0
+        return dx / d, dy / d
+
+    def _new_bullet(self, ghost, x, y, dx, dy, target, home_until=None):
+        self._bullet_id = (self._bullet_id + 1) & 0x7F
+        s = self.bullet_speed
+        return Bullet(self._bullet_id, ghost, x, y, dx * s, dy * s, target,
+                      self.t + BULLET_HOMING if home_until is None else home_until, self.t + BULLET_LIFE)
+
+    def _split_bullet(self, b):
+        """Ghost bullets split into 3 (or 4), each locking onto a different target."""
+        targets = self._targets(b.ghost, b.x, b.y)[:b.split]
+        base = math.atan2(b.vy, b.vx)
+        parts = []
+        for i in range(b.split):
+            if i < len(targets):
+                dx, dy = self._dir_to(b.x, b.y, targets[i])
+                target = targets[i].id
+            else:   # not enough targets: fan out in straight lines
+                a = base + (i - (b.split - 1) / 2) * 0.35
+                dx, dy, target = math.cos(a), math.sin(a), None
+            nb = self._new_bullet(b.ghost, b.x, b.y, dx, dy, target, b.home_until)
+            nb.die_at = b.die_at
+            parts.append(nb)
+        return parts
+
+    def _update_bullets(self):
+        t = self.t
+        pending = []
+        for b in self.bullets:
+            if b.split and t >= b.split_at:
+                pending.extend(self._split_bullet(b))
+            else:
+                pending.append(b)
+        self.bullets = []
+        s = self.bullet_speed
+        for b in pending:
+            if b.target is not None and t < b.home_until:
+                tp = self.players.get(b.target)
+                if tp and tp.alive and not tp.red:
+                    dx, dy = self._dir_to(b.x, b.y, tp)
+                    b.vx, b.vy = dx * s, dy * s
+            b.x += b.vx * DT
+            b.y += b.vy * DT
+            if (t >= b.die_at or not (0 < b.x < self.side and 0 < b.y < self.side)
+                    or hits_wall(b.x, b.y, BULLET_R, self.walls)):
+                continue
+            hit = None
+            for p in self.players.values():
+                # already-frozen players don't soak up the other pieces of a split shot
+                if p.ghost != b.ghost and p.alive and not p.red and not self.frozen(p):
+                    r = BULLET_R + self.radius(p)
+                    if (p.x - b.x) ** 2 + (p.y - b.y) ** 2 < r * r:
+                        hit = p
+                        break
+            if hit is None:
+                self.bullets.append(b)
+            elif not self.boosted(hit):   # spec 2.5: boosted players are immune
+                hit.frozen_until = t + (self.bal["ghost_freeze"] if hit.ghost else self.bal["human_freeze"])
+                self._correct(hit, force=True)
+
+    # ---- items ---------------------------------------------------------------------------
+
+    def _add_item(self, kind):
+        if len(self.items) >= MAX_ITEMS:
+            return
+        for _ in range(40):
+            x = self.rng.uniform(ITEM_R * 2, self.side - ITEM_R * 2)
+            y = self.rng.uniform(ITEM_R * 2, self.side - ITEM_R * 2)
+            if hits_wall(x, y, ITEM_R + 6, self.walls):
+                continue
+            if any((p.x - x) ** 2 + (p.y - y) ** 2 < (PLAYER_R * 4) ** 2 for p in self.players.values() if p.alive):
+                continue
+            while self._item_id in self.items:
+                self._item_id = (self._item_id + 1) & 0xFF
+            iid = self._item_id
+            self._item_id = (self._item_id + 1) & 0xFF
+            self.items[iid] = (kind, x, y)
+            self.out.append((None, struct.pack("<BBBBHH", S_ITEM, 1, iid, kind, self.q(x), self.q(y))))
+            return
+
+    def _pickups(self):
+        for iid, (kind, x, y) in list(self.items.items()):
+            for p in self.players.values():
+                r = ITEM_R + self.radius(p)
+                if p.alive and not p.red and (p.x - x) ** 2 + (p.y - y) ** 2 < r * r:
+                    del self.items[iid]
+                    self.out.append((None, struct.pack("<BBB", S_ITEM, 0, iid)))
+                    if kind == ITEM_SPEED:
+                        p.boost_until = self.t + (self.bal["ghost_boost_time"] if p.ghost else self.bal["human_boost_time"])
+                    else:
+                        p.ammo = min(255, p.ammo + 1)
+                        self.out.append((p.id, struct.pack("<BB", S_AMMO, p.ammo)))
+                    break
+
+    # ---- main tick -----------------------------------------------------------------------
+
+    def tick(self):
+        if self.winner is not None:
+            return
+        self.t += DT
+        for p in self.players.values():
+            if p.alive:
+                v = self.speed(p, grace=0.3)
+                p.allow = min(p.allow + v * DT, v * 0.5)   # tolerate up to 0.5 s of bunched-up packets
+        if self.t >= self.next_speed:
+            self._add_item(ITEM_SPEED)
+            self.next_speed = self._period(12, 15)
+        if self.t >= self.next_ammo:
+            self._add_item(ITEM_AMMO)
+            self.next_ammo = self._period(6, 8)
+        self._update_bullets()
+        self._pickups()
+        self._touches()
+        self._check_win()
+
+    def _touches(self):
+        ps = list(self.players.values())
+        ghosts = [g for g in ps if g.ghost and g.alive and not self.frozen(g)]
+        humans = [h for h in ps if not h.ghost and h.alive]
+        for h in humans:   # spec 2.8: red light protects from ghosts
+            if not h.red and any(self._touching(g, h) for g in ghosts):
+                h.alive = False
+        free = [h for h in humans if h.alive and not h.red]
+        for h in humans:   # a free human touching a red-light human releases them
+            if h.red and any(self._touching(h, f) for f in free):
+                h.red = False
+
+    def _check_win(self):
+        humans = [h for h in self.players.values() if not h.ghost and h.alive]
+        if not any(g.ghost for g in self.players.values()):
+            self.winner = 0   # every ghost left the game
+        elif all(h.red for h in humans):
+            self.winner = 1   # spec 2.9: everyone caught or frozen in red light
+        elif self.t >= GAME_SECONDS:
+            self.winner = 0   # spec 2.10
+
+    # ---- messages ------------------------------------------------------------------------
+
+    def _player_entry(self, p):
+        p.sent = (self.flags(p), self.q(p.x), self.q(p.y))
+        return struct.pack("<BBHH", p.id, *p.sent)
+
+    def start_message(self):
+        b = self.bal
+        floats = (self.side, UNIT_SPEED, PLAYER_R, BOOST_SIZE, ITEM_R, BULLET_R,
+                  b["human_speed"], b["ghost_speed"], b["human_boost_speed"], b["ghost_boost_speed"])
+        head = struct.pack(f"<BHB{len(floats)}f", S_START, GAME_SECONDS, len(floats), *floats)
+        return head + bytes([len(self.players)]) + b"".join(self._player_entry(p) for p in self.players.values())
+
+    def snapshot(self):
+        """Delta snapshot: only players whose flags or position changed, plus live bullets."""
+        changed = []
+        for p in self.players.values():
+            if (self.flags(p), self.q(p.x), self.q(p.y)) != p.sent:
+                changed.append(self._player_entry(p))
+        if not changed and not self.bullets and not self._had_bullets:
+            return None
+        self._had_bullets = bool(self.bullets)
+        bullets = self.bullets[:255]
+        return (struct.pack("<BB", S_SNAP, len(changed)) + b"".join(changed) + bytes([len(bullets)])
+                + b"".join(struct.pack("<BHH", b.id | (0x80 if b.ghost else 0), self.q(b.x), self.q(b.y))
+                           for b in bullets))

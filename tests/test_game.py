@@ -1,0 +1,520 @@
+"""End-to-end tests: the real server on a local port, real WebSocket clients speaking the binary protocol.
+
+    python3 tests/test_game.py
+
+Clients move the way the browser does (60 fps, local collision, position packets). The tests reach into
+the server's Game object only to stage a situation (put a ghost next to someone, drop an item, stop
+random item spawns); every rule itself is exercised through the network.
+"""
+import asyncio
+import math
+import os
+import random
+import struct
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
+
+import game  # noqa: E402
+import server  # noqa: E402
+from game import (ITEM_AMMO, ITEM_SPEED, PLAYER_R, WALLS_REL, arena_side, balance, ghost_count,  # noqa: E402
+                  hits_wall, push_out, scaled_walls, Game)
+from protocol import (C_ADD_BOT, C_REMOVE_BOT, C_CREATE, C_JOIN, C_POS, C_RED, C_SHOOT, C_START, E_IN_GAME, E_NEED_PLAYERS,  # noqa: E402
+                      E_NO_ROOM, E_NOT_HOST, F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, S_AMMO, S_ERROR,
+                      S_ITEM, S_OVER, S_ROOM, S_SETPOS, S_SNAP, S_START, open_ws, pack_name, ws_frame, ws_read)
+
+
+class Client:
+    """Headless player. Tracks what a browser would know."""
+
+    def __init__(self, name):
+        self.name = name
+        self.me = self.code = self.host = None
+        self.members = 0
+        self.playing_flag = 0
+        self.flags = {}
+        self.seen = {}           # pid -> OR of every flag value ever seen (catches short freezes)
+        self.errors = []
+        self.setpos = 0
+        self.ammo = 0
+        self.items = {}
+        self.winner = None
+        self.starts = 0
+        self.pos = None
+        self.closed = False
+
+    async def connect(self, port):
+        self.reader, self.writer = await open_ws("127.0.0.1", port)
+        self.task = asyncio.create_task(self._read())
+
+    async def _read(self):
+        try:
+            while True:
+                _, d = await ws_read(self.reader)
+                self._handle(d)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            self.closed = True
+
+    def _set_flags(self, pid, fl):
+        self.flags[pid] = fl
+        self.seen[pid] = self.seen.get(pid, 0) | fl
+
+    def _handle(self, d):
+        op = d[0]
+        if op == S_ROOM:
+            self.code, self.me, self.host, self.playing_flag, self.members = struct.unpack_from("<IBBBB", d, 1)
+        elif op == S_ERROR:
+            self.errors.append(d[1])
+        elif op == S_START:
+            k = d[3]
+            f = struct.unpack_from(f"<{k}f", d, 4)
+            self.side, self.unit, self.r, self.boost_size = f[:4]
+            self.speeds = f[6:10]
+            self.walls = scaled_walls(self.side)
+            off = 4 + 4 * k
+            self.flags, self.seen, self.items, self.ammo, self.winner = {}, {}, {}, 0, None
+            for i in range(d[off]):
+                pid, fl, x, y = struct.unpack_from("<BBHH", d, off + 1 + i * 6)
+                self._set_flags(pid, fl)
+                if pid == self.me:
+                    self.pos = [x / 65535 * self.side, y / 65535 * self.side]
+            self.starts += 1
+        elif op == S_SNAP:
+            for i in range(d[1]):
+                pid, fl, _, _ = struct.unpack_from("<BBHH", d, 2 + i * 6)
+                self._set_flags(pid, fl)
+        elif op == S_SETPOS:
+            x, y = struct.unpack_from("<HH", d, 1)
+            self.pos = [x / 65535 * self.side, y / 65535 * self.side]
+            self.setpos += 1
+        elif op == S_AMMO:
+            self.ammo = d[1]
+        elif op == S_ITEM:
+            if d[1]:
+                self.items[d[2]] = d[3]
+            else:
+                self.items.pop(d[2], None)
+        elif op == S_OVER:
+            self.winner = d[1]
+
+    def send(self, payload):
+        self.writer.write(ws_frame(payload, masked=True))
+
+    @property
+    def my_flags(self):
+        return self.flags.get(self.me, 0)
+
+    @property
+    def ghost(self):
+        return bool(self.my_flags & F_GHOST)
+
+    def speed(self):
+        fl = self.my_flags
+        return self.speeds[(2 if fl & F_BOOST else 0) + (1 if fl & F_GHOST else 0)] * self.unit
+
+    async def walk(self, tx, ty, max_seconds=5.0, jitter=True, stop_at=None):
+        """Move toward (tx, ty) exactly like client/game.js: real frame times, local collision, 5-byte POS."""
+        loop = asyncio.get_running_loop()
+        last = start = loop.time()
+        while loop.time() - start < max_seconds:
+            await asyncio.sleep(random.uniform(0.008, 0.022) if jitter else 1 / 60)
+            now = loop.time()
+            dt = min(0.05, now - last)
+            last = now
+            if stop_at and stop_at():
+                return True
+            fl = self.my_flags
+            if not fl & F_ALIVE or fl & (F_RED | F_FROZEN):
+                continue
+            x, y = self.pos
+            dx, dy = tx - x, ty - y
+            d = math.hypot(dx, dy)
+            if d < 2:
+                return True
+            dist = min(d, self.speed() * dt)
+            r = self.r * (self.boost_size if fl & F_BOOST else 1)
+            steps = math.ceil(dist / self.r) or 1
+            for _ in range(steps):
+                x, y = push_out(x + dx / d * dist / steps, y + dy / d * dist / steps, r, self.walls, self.side)
+            self.pos = [x, y]
+            self.send(struct.pack("<BHH", C_POS, round(x / self.side * 65535), round(y / self.side * 65535)))
+        return False
+
+    def close(self):
+        self.writer.close()
+
+
+async def until(cond, timeout=3.0, what="condition"):
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while not cond():
+        if loop.time() > end:
+            raise AssertionError(f"timed out waiting for {what}")
+        await asyncio.sleep(0.005)
+
+
+class ServerTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        server.rooms.clear()
+        game.GAME_SECONDS = 180
+        self.srv = await asyncio.start_server(server.handle, "127.0.0.1", 0)
+        self.port = self.srv.sockets[0].getsockname()[1]
+        server.PORT = self.port
+        self.clients = []
+
+    async def asyncTearDown(self):
+        for c in self.clients:
+            c.close()
+        for room in list(server.rooms.values()):
+            if room.task:
+                room.task.cancel()
+        self.srv.close()
+        await self.srv.wait_closed()
+
+    async def client(self, name):
+        c = Client(name)
+        await c.connect(self.port)
+        self.clients.append(c)
+        return c
+
+    async def lobby(self, n):
+        host = await self.client("host")
+        host.send(bytes([C_CREATE]) + pack_name(host.name))
+        await until(lambda: host.code, what="room created")
+        cs = [host]
+        for i in range(1, n):
+            c = await self.client(f"p{i}")
+            c.send(struct.pack("<BI", C_JOIN, host.code) + pack_name(c.name))
+            cs.append(c)
+        await until(lambda: all(c.members == n for c in cs), what="everyone in lobby")
+        return cs, server.rooms[host.code]
+
+    async def started(self, n=4):
+        cs, room = await self.lobby(n)
+        cs[0].send(bytes([C_START]))
+        await until(lambda: all(c.starts == 1 for c in cs), what="game start")
+        g = room.game
+        g.next_speed = g.next_ammo = 1e9     # no random items unless a test drops one
+        ghosts = [c for c in cs if c.ghost]
+        humans = [c for c in cs if not c.ghost]
+        return cs, room, g, ghosts, humans
+
+    def place(self, g, c, fx, fy):
+        """Teleport a player (test staging only) and tell its client, like a SETPOS would."""
+        p = g.players[c.me]
+        p.x, p.y = fx * g.side, fy * g.side
+        c.pos = [p.x, p.y]
+
+    # ---- lobby ------------------------------------------------------------------------------
+
+    async def test_lobby_flow_and_errors(self):
+        stranger = await self.client("x")
+        stranger.send(struct.pack("<BI", C_JOIN, 999999) + pack_name("x"))
+        await until(lambda: stranger.errors == [E_NO_ROOM], what="no-room error")
+
+        cs, room = await self.lobby(3)
+        self.assertTrue(100000 <= cs[0].code <= 999999)
+        self.assertEqual({c.me for c in cs}, {0, 1, 2})
+        cs[1].send(bytes([C_START]))
+        await until(lambda: cs[1].errors == [E_NOT_HOST], what="not-host error")
+        cs[0].send(bytes([C_START]))
+        await until(lambda: cs[0].errors == [E_NEED_PLAYERS], what="need-4 error")
+
+        stranger.send(struct.pack("<BI", C_JOIN, cs[0].code) + pack_name("x"))
+        await until(lambda: cs[0].members == 4, what="4th player")
+        cs[0].send(bytes([C_START]))
+        await until(lambda: all(c.starts == 1 for c in cs + [stranger]), what="start")
+        self.assertEqual(sum(1 for c in cs + [stranger] if c.ghost), 1)
+
+        late = await self.client("late")
+        late.send(struct.pack("<BI", C_JOIN, cs[0].code) + pack_name("late"))
+        await until(lambda: late.errors == [E_IN_GAME], what="in-progress error")
+
+    async def test_duplicate_names_get_numbered(self):
+        cs, room = await self.lobby(3)
+        twin = await self.client("host")
+        twin.send(struct.pack("<BI", C_JOIN, cs[0].code) + pack_name("host"))
+        await until(lambda: cs[0].members == 4, what="twin joined")
+        self.assertIn("host_2", [n for n, _ in room.members.values()])
+
+    async def test_host_adds_bots_and_plays_with_them(self):
+        cs, room = await self.lobby(1)
+        host = cs[0]
+        for _ in range(3):
+            host.send(bytes([C_ADD_BOT]))
+        await until(lambda: host.members == 4, what="3 bots in lobby")
+        self.assertEqual(sorted(n for n, _ in room.members.values() if n != "host"), ["Bot_1", "Bot_2", "Bot_3"])
+        self.assertEqual(room.host, host.me)
+        host.send(bytes([C_REMOVE_BOT]))
+        await until(lambda: host.members == 3, what="bot removed")
+        host.send(bytes([C_ADD_BOT]))
+        await until(lambda: host.members == 4, what="bot re-added")
+        host.send(bytes([C_START]))
+        await until(lambda: host.starts == 1, what="start with bots")
+        g = room.game
+        bot_ids = room.bot_pids()
+        start = {pid: (g.players[pid].x, g.players[pid].y) for pid in bot_ids}
+        await asyncio.sleep(1.0)
+        moved = [pid for pid in bot_ids if g.players[pid].alive and
+                 math.hypot(g.players[pid].x - start[pid][0], g.players[pid].y - start[pid][1]) > 30]
+        self.assertTrue(moved, "bots should be moving around")
+
+    async def test_only_host_adds_bots_and_bots_leave_with_people(self):
+        cs, room = await self.lobby(2)
+        cs[1].send(bytes([C_ADD_BOT]))
+        await until(lambda: cs[1].errors == [E_NOT_HOST], what="not-host error")
+        cs[0].send(bytes([C_ADD_BOT]))
+        cs[0].send(bytes([C_ADD_BOT]))
+        await until(lambda: cs[1].members == 4, what="bots joined")
+        cs[0].close()
+        await until(lambda: cs[1].members == 3 and cs[1].host == cs[1].me, what="human becomes host, not a bot")
+        cs[1].close()
+        await until(lambda: room.code not in server.rooms, what="room closed once only bots remained")
+
+    async def test_host_leaves_lobby(self):
+        cs, room = await self.lobby(3)
+        cs[0].close()
+        await until(lambda: cs[1].members == 2, what="host gone")
+        self.assertEqual(cs[1].host, cs[1].me)   # next player becomes host
+
+    # ---- movement ---------------------------------------------------------------------------
+
+    async def test_normal_movement_is_never_corrected(self):
+        cs, room, g, ghosts, humans = await self.started()
+        g.players[ghosts[0].me].frozen_until = 1e9
+        h = humans[0]
+        self.place(g, h, 0.30, 0.10)
+        # into the top bar and slide along it, then around the arena edge and back
+        for tx, ty in [(0.70, 0.22), (0.95, 0.05), (0.95, 0.95), (0.40, 0.55)]:
+            await h.walk(tx * g.side, ty * g.side, max_seconds=2.5)
+        await asyncio.sleep(0.1)
+        self.assertEqual(h.setpos, 0)
+        sp = g.players[h.me]
+        self.assertLess(math.hypot(sp.x - h.pos[0], sp.y - h.pos[1]), 1.0)
+
+    async def test_speed_hack_is_clamped(self):
+        cs, room, g, ghosts, humans = await self.started()
+        h = humans[0]
+        await asyncio.sleep(0.3)
+        start = g.players[h.me].x
+        h.send(struct.pack("<BHH", C_POS, 65000, round(g.players[h.me].y / g.side * 65535)))
+        await until(lambda: h.setpos >= 1, what="correction")
+        moved = abs(g.players[h.me].x - start)
+        self.assertLessEqual(moved, g.speed(g.players[h.me]) * 0.5 + 1)
+
+    async def test_boost_speed_and_size_without_corrections(self):
+        cs, room, g, ghosts, humans = await self.started()
+        g.players[ghosts[0].me].frozen_until = 1e9
+        h = humans[0]
+        self.place(g, h, 0.08, 0.08)
+        g.items[200] = (ITEM_SPEED, h.pos[0], h.pos[1])
+        await until(lambda: h.my_flags & F_BOOST, what="boost flag")
+        self.assertEqual(h.items, {})
+        boost_time = g.bal["human_boost_time"]
+        self.assertAlmostEqual(g.radius(g.players[h.me]), PLAYER_R * 1.3)
+        # keep running back and forth across the moment the boost ends
+        loop = asyncio.get_running_loop()
+        end = loop.time() + boost_time + 0.6
+        while loop.time() < end:
+            tx = 0.92 if h.pos[0] < g.side / 2 else 0.08
+            await h.walk(tx * g.side, 0.08 * g.side, max_seconds=end - loop.time())
+        self.assertFalse(h.my_flags & F_BOOST)
+        self.assertEqual(h.setpos, 0)
+
+    # ---- red light, catching, rescue --------------------------------------------------------
+
+    async def test_red_light_protects_and_rescue_frees(self):
+        cs, room, g, ghosts, humans = await self.started()
+        ghost, (a, b, c) = ghosts[0], humans
+        gp = g.players[ghost.me]
+        gp.frozen_until = 1e9
+        self.place(g, a, 0.35, 0.40)
+        self.place(g, b, 0.65, 0.40)
+        self.place(g, c, 0.92, 0.92)
+        self.place(g, ghost, 0.08, 0.92)
+        await asyncio.sleep(0.05)
+
+        a.send(bytes([C_RED]))
+        await until(lambda: all(x.flags[a.me] & F_RED for x in cs), what="red flag everywhere")
+        before = (g.players[a.me].x, g.players[a.me].y)
+        a.send(struct.pack("<BHH", C_POS, round(0.45 * 65535), round(0.40 * 65535)))
+        await until(lambda: a.setpos >= 1, what="red player pushed back")
+        self.assertEqual((g.players[a.me].x, g.players[a.me].y), before)
+
+        gp.frozen_until = 0                    # ghost sits right on the red human
+        gp.x, gp.y = before
+        await asyncio.sleep(0.2)
+        self.assertTrue(a.flags[a.me] & F_ALIVE)
+        gp.x, gp.y = 0.08 * g.side, 0.92 * g.side
+        gp.frozen_until = 1e9
+
+        await b.walk(*before, max_seconds=3, stop_at=lambda: not b.flags[a.me] & F_RED)
+        await until(lambda: not a.flags[a.me] & F_RED, what="rescue")
+        self.assertTrue(b.flags[b.me] & F_ALIVE)
+
+    async def test_ghost_catches_human(self):
+        cs, room, g, ghosts, humans = await self.started()
+        ghost, h = ghosts[0], humans[0]
+        for i, other in enumerate(humans[1:]):
+            self.place(g, other, 0.92, 0.08 + 0.84 * i)
+        self.place(g, h, 0.35, 0.35)
+        self.place(g, ghost, 0.08, 0.35)
+        g.players[h.me].frozen_until = 1e9     # sitting duck
+        await ghost.walk(0.35 * g.side, 0.35 * g.side, max_seconds=3,
+                         stop_at=lambda: not ghost.flags[h.me] & F_ALIVE)
+        await until(lambda: all(not x.flags[h.me] & F_ALIVE for x in cs), what="caught everywhere")
+        self.assertTrue(all(x.flags[o.me] & F_ALIVE for x in cs for o in humans[1:]))
+
+    # ---- freeze bullets ---------------------------------------------------------------------
+
+    async def test_ghost_bullet_splits_and_freezes_three_humans(self):
+        cs, room, g, ghosts, humans = await self.started()
+        ghost = ghosts[0]
+        self.place(g, ghost, 0.06, 0.07)
+        for c, fx in zip(humans, (0.40, 0.65, 0.92)):
+            self.place(g, c, fx, 0.07)
+            g.players[c.me].allow = 0
+        g.items[201] = (ITEM_AMMO, g.players[ghost.me].x, g.players[ghost.me].y)
+        await until(lambda: ghost.ammo == 1, what="ammo pickup")
+        ghost.send(bytes([C_SHOOT]))
+        await until(lambda: ghost.ammo == 0, what="ammo spent")
+        await asyncio.sleep(0.06)
+        self.assertEqual(len(g.bullets), 3)                       # 3 humans < 5 x 1 ghost -> 3 pieces
+        self.assertEqual(len({b.target for b in g.bullets}), 3)   # each on a different human
+        await until(lambda: all(ghost.seen[h.me] & F_FROZEN for h in humans), timeout=3, what="all frozen")
+        await until(lambda: not any(ghost.flags[h.me] & F_FROZEN for h in humans), timeout=3, what="thaw")
+
+    async def test_boosted_player_is_immune_and_frozen_ghost_cannot_catch(self):
+        cs, room, g, ghosts, humans = await self.started()
+        ghost, (a, b, c) = ghosts[0], humans
+        self.place(g, ghost, 0.06, 0.07)
+        self.place(g, a, 0.40, 0.07)
+        self.place(g, b, 0.92, 0.50)
+        self.place(g, c, 0.92, 0.92)
+        g.players[a.me].boost_until = 1e9
+        g.items[202] = (ITEM_AMMO, g.players[ghost.me].x, g.players[ghost.me].y)
+        await until(lambda: ghost.ammo == 1, what="ghost ammo")
+        ghost.send(bytes([C_SHOOT]))
+        await asyncio.sleep(1.5)
+        self.assertFalse(ghost.seen[a.me] & F_FROZEN)   # spec 2.5: boosted = immune
+
+        # a human shoots the ghost; a frozen ghost can't catch
+        g.players[a.me].boost_until = 0
+        g.items[203] = (ITEM_AMMO, g.players[a.me].x, g.players[a.me].y)
+        await until(lambda: a.ammo == 1, what="human ammo")
+        a.send(bytes([C_SHOOT]))
+        await until(lambda: a.flags[ghost.me] & F_FROZEN, timeout=2, what="ghost frozen")
+        gp = g.players[ghost.me]
+        gp.x, gp.y = g.players[a.me].x, g.players[a.me].y
+        await asyncio.sleep(0.2)
+        self.assertTrue(a.flags[a.me] & F_ALIVE)
+
+    async def test_ghost_cannot_red_light(self):
+        cs, room, g, ghosts, humans = await self.started()
+        ghosts[0].send(bytes([C_RED]))
+        await asyncio.sleep(0.1)
+        self.assertFalse(g.players[ghosts[0].me].red)
+
+    # ---- endings ----------------------------------------------------------------------------
+
+    async def test_all_red_means_ghosts_win(self):
+        cs, room, g, ghosts, humans = await self.started()
+        for h in humans:
+            h.send(bytes([C_RED]))
+        await until(lambda: all(c.winner == 1 for c in cs), what="ghosts win")
+        await until(lambda: cs[0].playing_flag == 0, what="room back to lobby")
+
+    async def test_time_up_means_humans_win_and_room_can_replay(self):
+        game.GAME_SECONDS = 1
+        cs, room, g, ghosts, humans = await self.started()
+        g.players[ghosts[0].me].frozen_until = 1e9
+        await until(lambda: all(c.winner == 0 for c in cs), timeout=3, what="humans win")
+        await until(lambda: room.game is None, what="game cleared")
+        cs[0].send(bytes([C_START]))
+        await until(lambda: all(c.starts == 2 and c.winner is None for c in cs), what="second round")
+
+    async def test_ghost_leaving_ends_game(self):
+        cs, room, g, ghosts, humans = await self.started()
+        ghosts[0].close()
+        await until(lambda: all(h.winner == 0 for h in humans), what="humans win")
+        await until(lambda: humans[0].members == 3, what="room info")
+
+    async def test_nine_players_two_ghosts_and_four_way_split(self):
+        cs, room, g, ghosts, humans = await self.started(9)
+        self.assertEqual(len(ghosts), 2)
+        self.assertAlmostEqual(g.side, arena_side(9))
+        # kill humans down to 5 vs 1 alive ghost -> 4 pieces (spec 2.6)
+        for h in humans[5:]:
+            g.players[h.me].alive = False
+        g.players[ghosts[1].me].alive = False
+        sh = g.players[ghosts[0].me]
+        sh.ammo = 1
+        ghosts[0].send(bytes([C_SHOOT]))
+        await until(lambda: len(g.bullets) == 4, timeout=1, what="4-way split")
+
+
+class RulesTest(unittest.TestCase):
+    def test_ghost_count(self):
+        self.assertEqual([ghost_count(n) for n in (4, 8, 9, 14, 15, 20, 21, 26, 27)], [1, 1, 2, 2, 3, 3, 4, 4, 5])
+
+    def test_balance_matches_spreadsheet(self):
+        b = balance(4)
+        expect = {"human_speed": 1.2501, "human_freeze": 1.5, "ghost_freeze": 3, "human_boost_time": 1.802890162,
+                  "human_boost_speed": 2.3001, "ghost_boost_time": 8.571428571, "ghost_boost_speed": 1.35}
+        for k, v in expect.items():
+            self.assertAlmostEqual(b[k], v, places=6, msg=k)
+        b = balance(7)
+        self.assertAlmostEqual(b["human_boost_time"], 3.0655, places=3)
+        self.assertAlmostEqual(b["ghost_boost_time"], 2.39408, places=4)
+        self.assertEqual(balance(30), balance(22))
+
+    def test_arena_grows_20_percent_area_per_player(self):
+        self.assertAlmostEqual(arena_side(5) ** 2 / arena_side(4) ** 2, 1.2)
+        self.assertAlmostEqual(arena_side(10) ** 2 / arena_side(4) ** 2, 2.2)
+
+    def test_spawns(self):
+        for n in range(4, 33):
+            for seed in range(25):
+                g = Game([(i, f"p{i}") for i in range(n)], random.Random(seed))
+                corners = {}
+                for p in g.players.values():
+                    self.assertFalse(hits_wall(p.x, p.y, PLAYER_R, g.walls))
+                    self.assertTrue(PLAYER_R <= p.x <= g.side - PLAYER_R and PLAYER_R <= p.y <= g.side - PLAYER_R)
+                    corners.setdefault((p.x < g.side / 2, p.y < g.side / 2), set()).add(p.ghost)
+                self.assertTrue(all(len(t) == 1 for t in corners.values()), "teams mixed in a corner")
+                self.assertLessEqual(sum(1 for t in corners.values() if True in t), 2)
+                self.assertEqual(len(corners), 4 if n - ghost_count(n) >= 3 else len(corners))
+
+    def test_item_periods(self):
+        g = Game([(i, "p") for i in range(16)], random.Random(0))   # rate = 1 + 8/8 = 2
+        self.assertEqual(g.item_rate, 2)
+        g.t = 0
+        p = [g._period(12, 15) for _ in range(200)]
+        self.assertTrue(all(6 <= x <= 7.5 for x in p))
+        g.t = game.GAME_SECONDS - 30                                  # last minute: x0.7
+        p = [g._period(12, 15) - g.t for _ in range(200)]
+        self.assertTrue(all(12 * 0.7 / 2 - 1e-9 <= x <= 15 * 0.7 / 2 + 1e-9 for x in p))
+        self.assertEqual(Game([(i, "p") for i in range(5)]).item_rate, 1)
+
+    def test_items_spawn_during_play(self):
+        g = Game([(i, "p") for i in range(4)], random.Random(1))
+        kinds = []
+        for _ in range(int(40 / game.DT)):
+            g.tick()
+            for pid, msg in g.out:
+                if msg[0] == S_ITEM and msg[1] == 1:
+                    kinds.append(msg[3])
+            g.out.clear()
+        self.assertGreaterEqual(kinds.count(ITEM_SPEED), 2)
+        self.assertGreaterEqual(kinds.count(ITEM_AMMO), 4)
+
+    def test_walls_match_client(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "client", "game.js")) as f:
+            js = f.read()
+        for w in WALLS_REL:
+            self.assertIn("[" + ", ".join(f"{v:.3f}" for v in w) + "]", js)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

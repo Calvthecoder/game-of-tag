@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#14143f">
+<link rel="icon" href="data:,">
+<title>線上紅綠燈 Red Light Tag</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=Source+Sans+3:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<section id="join" class="screen active">
+  <h1 class="title">線上紅綠燈<small>RED LIGHT TAG</small></h1>
+  <div class="form">
+    <label for="nick">NickName</label>
+    <input id="nick" maxlength="16" autocomplete="off" spellcheck="false">
+    <label for="code">Room Number</label>
+    <input id="code" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="6 digits" autocomplete="off">
+  </div>
+  <button id="joinBtn" class="glow-btn">JOIN ROOM</button>
+  <button id="createBtn" class="text-btn">or create a new room</button>
+  <p id="joinMsg" class="msg" role="status"></p>
+</section>
+
+<section id="lobby" class="screen">
+  <p class="eyebrow">ROOM NUMBER</p>
+  <p id="roomCode" class="room-code">------</p>
+  <p class="hint">Friends join with this number</p>
+  <ul id="playerList"></ul>
+  <div id="botControls" class="bot-controls">
+    <button id="addBotBtn" class="small-btn">+ BOT</button>
+    <button id="removeBotBtn" class="small-btn">− BOT</button>
+  </div>
+  <p id="lobbyMsg" class="msg" role="status"></p>
+  <button id="startBtn" class="glow-btn">START GAME</button>
+</section>
+
+<section id="game" class="screen">
+  <header class="hud">
+    <div class="clock"><i class="clock-icon"></i><span id="timer">03:00</span></div>
+    <div id="humanCount" class="count">Human 0/0</div>
+  </header>
+  <div id="stage"><canvas id="cv"></canvas></div>
+  <div id="controls">
+    <div id="stick" aria-label="Move">
+      <b class="arrow up"></b><b class="arrow down"></b><b class="arrow left"></b><b class="arrow right"></b>
+      <div id="knob"></div>
+    </div>
+    <div class="actions">
+      <button id="redBtn" aria-label="Red light"></button>
+      <div class="fire-wrap">
+        <button id="fireBtn" aria-label="Shoot freeze bullet">
+          <svg viewBox="-50 -50 100 100" aria-hidden="true"><g id="flake" stroke="#cfd8ff" stroke-width="5" stroke-linecap="round" fill="none">
+            <path d="M0-38V38M-33-19 33 19M-33 19 33-19"/>
+            <path d="M-9-29 0-20 9-29M-9 29 0 20 9 29M-30-6-21-11-23-21M30 6 21 11 23 21M-30 6-21 11-23 21M30-6 21-11 23-21"/>
+          </g></svg>
+        </button>
+        <span id="ammo" class="ammo">x0</span>
+      </div>
+    </div>
+  </div>
+  <div id="keys">WASD / Arrow keys: move · <b>Q</b> red light · <b>E</b> freeze bullet <span id="ammoKeys" class="ammo">x0</span></div>
+  <div id="spectate" hidden>You were caught · spectating</div>
+  <div id="banner" aria-live="polite"></div>
+  <div id="result" hidden>
+    <div class="result-card">
+      <h2 id="resultTitle"></h2>
+      <p id="resultSub"></p>
+      <button id="againBtn" class="glow-btn">BACK TO LOBBY</button>
+    </div>
+  </div>
+  <span id="ping"></span>
+</section>
+
+<script src="game.js"></script>
+</body>
+</html>
