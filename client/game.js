@@ -9,8 +9,8 @@ const S_ROOM = 0x81, S_ERROR = 0x82, S_START = 0x83, S_SNAP = 0x84, S_ITEM = 0x8
 const F_GHOST = 1, F_ALIVE = 2, F_RED = 4, F_FROZEN = 8, F_BOOST = 16;
 const ITEM_SPEED = 0;
 const ERRORS = {
-  1: 'Room not found', 2: 'That game has already started', 3: 'Room is full',
-  4: 'Need at least 4 players to start', 5: 'Only the host can start',
+  1: '找不到房間，請確認號碼', 2: '這場遊戲已經開始囉', 3: '房間已滿',
+  4: '至少需要 4 位玩家，可加入機器人', 5: '等房主按下開始吧',
 };
 // Keep in sync with WALLS_REL in server/game.py: [cx, cy, halfW, halfH, round] as arena fractions.
 const WALLS_REL = [
@@ -23,7 +23,8 @@ const WALLS_REL = [
 
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder(), dec = new TextDecoder();
-const touch = matchMedia('(pointer: coarse)').matches || /[?&]touch\b/.test(location.search);
+const touch = matchMedia('(any-pointer: coarse)').matches || navigator.maxTouchPoints > 0
+  || /[?&]touch\b/.test(location.search);
 document.body.classList.toggle('touch', touch);
 
 const st = {
@@ -45,10 +46,10 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   ws.onmessage = e => onMessage(new DataView(e.data));
   ws.onclose = () => {
-    const m = 'Disconnected from the server. Reload the page to reconnect.';
+    const m = '連線中斷，請重新整理頁面以連線。';
     $('joinMsg').textContent = m;
     $('lobbyMsg').textContent = m;
-    if (st.screen === 'game') banner('Disconnected', 'Reload the page to reconnect', 1e9);
+    if (st.screen === 'game') banner('連線中斷', '請重新整理頁面，再回來一起玩！', 1e9);
   };
 }
 function send(buf) { if (ws && ws.readyState === 1) ws.send(buf); }
@@ -101,8 +102,8 @@ function onMessage(dv) {
         let p = st.players.get(id);
         if (!p) { p = { flags, x, y, dx: x, dy: y }; st.players.set(id, p); }
         if (id === st.me) {
-          if (p.flags & F_ALIVE && !(flags & F_ALIVE)) banner('CAUGHT!', 'You are out. Keep watching.', 2500);
-          else if (!(p.flags & F_FROZEN) && flags & F_FROZEN) banner('FROZEN', '', 900);
+          if (p.flags & F_ALIVE && !(flags & F_ALIVE)) banner('被抓到啦！', '先幫夥伴加油，下一局再挑戰！', 2500);
+          else if (!(p.flags & F_FROZEN) && flags & F_FROZEN) banner('凍住了！', '稍等一下就能繼續跑', 900);
         } else { p.x = x; p.y = y; }
         p.flags = flags;
       }
@@ -166,17 +167,17 @@ function onStart(dv) {
   const ghost = st.players.get(st.me).flags & F_GHOST;
   $('redBtn').hidden = !!ghost;
   layout();
-  banner(ghost ? 'You are a GHOST' : 'You are a HUMAN',
-    ghost ? 'Catch every human!' : (touch ? 'Run! Red button = red light' : 'Run! Press Q for red light'), 2600);
+  banner(ghost ? '巫婆出動！' : '快跑，小朋友！',
+    ghost ? '追上並抓住所有小朋友！' : (touch ? '躲開巫婆！按「停」就能亮紅燈' : '躲開巫婆！按 Q 亮紅燈，按 E 發射冰凍子彈'), 3200);
 }
 
 function onOver(winner) {
   st.playing = false;
   const me = st.players.get(st.me);
   const mine = me ? (me.flags & F_GHOST ? 1 : 0) : -1;
-  $('resultTitle').textContent = winner ? 'GHOSTS WIN' : 'HUMANS WIN';
-  $('resultTitle').style.color = winner ? '#c49bff' : '#6be04f';
-  $('resultSub').textContent = mine === winner ? 'Your team won!' : 'Your team lost.';
+  $('resultTitle').textContent = winner ? '巫婆大獲全勝！' : '小朋友逃脫成功！';
+  $('resultTitle').style.color = winner ? '#78549d' : '#4f763d';
+  $('resultSub').textContent = mine === winner ? '漂亮！這一局屬於你們 ✦' : '差一點點！再來一局吧。';
   $('result').hidden = false;
   $('banner').classList.remove('show');
 }
@@ -205,10 +206,10 @@ function renderLobby() {
   list.textContent = '';
   for (const [id, name] of st.names) {
     const li = document.createElement('li');
-    li.textContent = name;
+    li.textContent = /^Bot_\d+$/.test(name) ? `機器人 ${name.split('_')[1]}` : name;
     if (id === st.me) li.className = 'me';
     else if (/^Bot_\d+$/.test(name)) li.className = 'bot';
-    const tags = [id === st.host && 'host', id === st.me && 'you'].filter(Boolean);
+    const tags = [id === st.host && '房主', id === st.me && '你'].filter(Boolean);
     if (tags.length) {
       const t = document.createElement('span');
       t.className = 'tag'; t.textContent = `(${tags.join(', ')})`;
@@ -223,8 +224,8 @@ function renderLobby() {
   $('removeBotBtn').disabled = ![...st.names.values()].some(v => /^Bot_\d+$/.test(v));
   $('startBtn').disabled = n < 4;
   $('lobbyMsg').classList.add('info');
-  $('lobbyMsg').textContent = n < 4 ? `Waiting for players (${n}/4)…`
-    : isHost ? `${n} players ready` : 'Waiting for the host to start…';
+  $('lobbyMsg').textContent = n < 4 ? `已集合 ${n} / 4 人，${isHost ? '加入機器人就能先玩囉！' : '等其他夥伴加入吧！'}`
+    : isHost ? `${n} 位夥伴準備好了，隨時可以出發！` : '夥伴到齊，等待房主開始…';
 }
 
 let bannerTimer = 0;
@@ -277,14 +278,23 @@ function moveStick(e) {
   stick.x = live ? x : 0; stick.y = live ? y : 0;
   knob.style.transform = `translate(${x * rad * 0.55}px, ${y * rad * 0.55}px)`;
 }
-stickEl.addEventListener('pointerdown', e => { stick.id = e.pointerId; stickEl.setPointerCapture(e.pointerId); moveStick(e); });
+stickEl.addEventListener('pointerdown', e => {
+  if (stick.id !== null) return;
+  stick.id = e.pointerId; stickEl.setPointerCapture(e.pointerId); moveStick(e);
+});
 stickEl.addEventListener('pointermove', e => { if (e.pointerId === stick.id) moveStick(e); });
-for (const ev of ['pointerup', 'pointercancel']) {
+function resetStick() {
+  stick.id = null; stick.x = stick.y = 0; knob.style.transform = '';
+}
+for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) {
   stickEl.addEventListener(ev, e => {
-    if (e.pointerId !== stick.id) return;
-    stick.id = null; stick.x = stick.y = 0; knob.style.transform = '';
+    if (e.pointerId === stick.id) resetStick();
   });
 }
+addEventListener('blur', resetStick);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { keys.clear(); resetStick(); }
+});
 $('redBtn').addEventListener('pointerdown', e => { e.preventDefault(); op(C_RED); });
 $('fireBtn').addEventListener('pointerdown', e => { e.preventDefault(); op(C_SHOOT); });
 
@@ -298,7 +308,7 @@ $('code').addEventListener('input', e => { e.target.value = e.target.value.repla
 $('code').addEventListener('keydown', e => { if (e.key === 'Enter') $('joinBtn').click(); });
 $('joinBtn').addEventListener('click', () => {
   const code = $('code').value;
-  if (!/^\d{6}$/.test(code)) { $('joinMsg').textContent = 'Enter the 6-digit room number'; return; }
+  if (!/^\d{6}$/.test(code)) { $('joinMsg').textContent = '請輸入朋友分享的 6 位數房間號碼'; return; }
   rememberNick();
   const name = nameBytes();
   const buf = new Uint8Array(5 + name.length);
@@ -374,17 +384,37 @@ const view = { dpr: 1, s: 1, ox: 0, oy: 0, A: 0, bg: null };
 
 function layout() {
   const r = $('stage').getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return;
   view.dpr = Math.min(devicePixelRatio || 1, 2);
   cv.width = Math.round(r.width * view.dpr);
   cv.height = Math.round(r.height * view.dpr);
   const w = cv.width, h = cv.height;
-  view.A = Math.min(w, h) / 1.1;   // floor size; leaves room for the glowing border
+  // Use the empty side space for desktop player cards. On taller desktop
+  // windows reserve room for both cards without changing the world geometry.
+  const reserve = !touch && r.width >= 960 ? Math.min(240, r.width * .16) + 28 : 0;
+  view.A = Math.min(w - reserve * 2 * view.dpr, h) / 1.1;
+  const sideSpace = (r.width - view.A / view.dpr) / 2;
+  const showInfo = !touch && sideSpace >= 176 && r.height >= 240;
+  $('stage').style.setProperty('--player-panel-width', `${Math.floor(Math.min(240, sideSpace - 28))}px`);
+  $('witchPanel').hidden = $('childPanel').hidden = !showInfo;
   view.s = view.A / st.side;
   view.ox = (w - view.A) / 2;
   view.oy = (h - view.A) / 2;
   view.bg = renderArena();
 }
-addEventListener('resize', () => { if (st.screen === 'game') layout(); });
+// The actual stage changes size after rotation, browser toolbar changes and
+// touch-control reflow. Observe it rather than relying only on window.resize.
+let layoutFrame = 0;
+function scheduleLayout() {
+  cancelAnimationFrame(layoutFrame);
+  layoutFrame = requestAnimationFrame(() => {
+    if (st.screen === 'game' && st.P) layout();
+  });
+}
+addEventListener('resize', scheduleLayout);
+if (typeof ResizeObserver !== 'undefined') new ResizeObserver(scheduleLayout).observe($('stage'));
+if (window.visualViewport) window.visualViewport.addEventListener('resize', scheduleLayout);
+
 
 function roundRect(c, x, y, w, h, r) {
   c.beginPath();
@@ -395,48 +425,204 @@ function roundRect(c, x, y, w, h, r) {
 function renderArena() {
   const off = document.createElement('canvas');
   off.width = cv.width; off.height = cv.height;
-  const c = off.getContext('2d'), { A, ox, oy, s } = view;
-  const bw = A * 0.021;
-  c.save();
-  c.shadowColor = 'rgba(140, 220, 255, .55)'; c.shadowBlur = A * 0.04;
-  roundRect(c, ox - bw, oy - bw, A + 2 * bw, A + 2 * bw, A * 0.035);
-  c.fillStyle = '#b3f0ff'; c.fill();
-  c.restore();
-  const g = c.createRadialGradient(ox + A / 2, oy + A / 2, A * 0.1, ox + A / 2, oy + A / 2, A * 0.75);
-  g.addColorStop(0, '#1a176a'); g.addColorStop(1, '#2a2e85');
-  roundRect(c, ox, oy, A, A, A * 0.015);
-  c.fillStyle = g; c.fill();
-  for (const [cx, cy, hx, hy, rr] of st.walls) {
-    const x = ox + (cx - hx - rr) * s, y = oy + (cy - hy - rr) * s;
-    const w = (hx + rr) * 2 * s, h = (hy + rr) * 2 * s;
-    c.save();
-    c.shadowColor = 'rgba(150, 225, 255, .75)'; c.shadowBlur = A * 0.045;
-    roundRect(c, x, y, w, h, rr * s);
-    c.fillStyle = '#b3f0ff'; c.fill();
-    c.restore();
-    if (hx && hy) {   // centre block: purple glass inside
-      const ih = (hx + rr * 0.1) * s;
-      const ig = c.createRadialGradient(ox + cx * s, oy + cy * s, 0, ox + cx * s, oy + cy * s, ih * 1.4);
-      ig.addColorStop(0, '#7b4fe6'); ig.addColorStop(1, '#7aa6f0');
-      roundRect(c, ox + cx * s - ih, oy + cy * s - ih, ih * 2, ih * 2, rr * s * 0.5);
-      c.fillStyle = ig; c.fill();
-    } else {          // bars: thin gradient line along the core
-      const x1 = ox + (cx - hx) * s, y1 = oy + (cy - hy) * s, x2 = ox + (cx + hx) * s, y2 = oy + (cy + hy) * s;
-      const lg = c.createLinearGradient(x1, y1, x2, y2);
-      lg.addColorStop(0, '#86d3ff'); lg.addColorStop(0.5, '#7b4fe6'); lg.addColorStop(1, '#86d3ff');
-      c.strokeStyle = lg; c.lineWidth = rr * s * 0.4; c.lineCap = 'round';
-      c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+  const c = off.getContext('2d'), { A, ox, oy } = view;
+  const bw = A * 0.018;
+  c.imageSmoothingEnabled = false;
+  c.fillStyle = '#acbc8e';
+  c.fillRect(ox-bw+5, oy-bw+7, A+bw*2, A+bw*2);
+  c.fillStyle = '#49613c';
+  c.fillRect(ox-bw, oy-bw, A+bw*2, A+bw*2);
+  c.fillStyle = '#e0eac2'; c.fillRect(ox, oy, A, A);
+  const tile = A/20;
+  for (let row=0; row<20; row++) {
+    for (let col=0; col<20; col++) {
+      const x = ox+col*tile, y = oy+row*tile, u = tile/12;
+      if ((row+col)%2===0) {
+        c.fillStyle = '#dce6bb'; c.fillRect(x,y,tile,tile);
+      }
+      if ((row*7+col*11)%13===0) {
+        c.fillStyle = '#b2c68c';
+        c.fillRect(x+3*u,y+6*u,u,3*u);
+        c.fillRect(x+5*u,y+4*u,u,5*u);
+        c.fillRect(x+7*u,y+7*u,u,2*u);
+      }
+      // Tiny, low-contrast wildflowers belong to the ground, not the walls.
+      if ((row*13+col*7)%61===0) {
+        c.fillStyle = '#91ae73'; c.fillRect(x+8*u,y+7*u,u,3*u);
+        c.fillStyle = '#fff6d5';
+        c.fillRect(x+7*u,y+5*u,3*u,3*u);
+        c.fillStyle = '#d4b76f'; c.fillRect(x+8*u,y+6*u,u,u);
+      }
     }
   }
+  st.walls.forEach((wall,index) => drawBushWall(c,wall,index));
   return off;
 }
 
+// Chunky leaf pixels follow the existing solid collider. Small edge notches
+// create a jagged hedge silhouette; no smooth ellipse or rounded path is drawn.
+function drawBushWall(c, [cx,cy,hx,hy,rr], variant) {
+  const { s,ox,oy } = view;
+  const w = (hx+rr)*2, h = (hy+rr)*2, unit = rr/8;
+  const cols = Math.ceil(w/unit), rows = Math.ceil(h/unit);
+  const pw = w/cols, ph = h/rows, x0 = cx-w/2, y0 = cy-h/2;
+  const palettes = [
+    ['#354f35','#496d40','#60894a','#80a65c','#a6c77b'],
+    ['#3a5137','#506e42','#739451','#92b463','#b6ce84'],
+    ['#314d3d','#466b49','#5e8953','#81a66a','#a9c78a'],
+  ];
+  const colors = palettes[variant%palettes.length];
+  for (let row=0; row<rows; row++) {
+    for (let col=0; col<cols; col++) {
+      const dx=-w/2+(col+.5)*pw, dy=-h/2+(row+.5)*ph;
+      const qx=Math.max(Math.abs(dx)-hx,0), qy=Math.max(Math.abs(dy)-hy,0);
+      const edge=rr-Math.hypot(qx,qy);
+      // Deterministic two-pixel leaf tips break up the long straight edges.
+      const notch = ((Math.floor(col/2)*3+Math.floor(row/2)*5+variant)%5===0) ? unit*1.5 : 0;
+      if (edge<notch) continue;
+      const lx=(col+Math.floor(row/7)*3+variant*2)%8, ly=(row+variant)%7;
+      let shade=2;
+      // Repeated pointed leaf fans: pale tips, green sides, dark stems.
+      if (ly===0 && lx>=3 && lx<=4) shade=4;
+      else if (ly===1 && lx>=2 && lx<=5) shade=3;
+      else if (ly===2 && lx>=1 && lx<=6) shade=3;
+      else if (ly>=4 && (lx===3 || lx===4)) shade=1;
+      else if (lx===0 && ly>=3) shade=1;
+      if (edge<unit*1.1) shade=dy>0 ? 0 : 1;
+      else if (edge<unit*2 && dy<0) shade=3;
+      if (dy>h*.31 && shade>1) shade--;
+      c.fillStyle=colors[shade];
+      const x=Math.round(ox+(x0+col*pw)*s), y=Math.round(oy+(y0+row*ph)*s);
+      const ex=Math.round(ox+(x0+(col+1)*pw)*s), ey=Math.round(oy+(y0+(row+1)*ph)*s);
+      c.fillRect(x,y,ex-x,ey-y);
+    }
+  }
+}
+
 const COLORS = {
-  human: { ring: '#3fbf2a', fill: '#dcffd2', label: '#4fd03a' },
-  ghost: { ring: '#6a2ff0', fill: '#9a5cff', label: '#ff6ad5' },
-  red: { ring: '#ff2b36', fill: '#ff8a8a' },
-  frozen: { ring: '#5cc8ff', fill: '#e6f9ff' },
+  human: { ring: '#42523a', fill: '#91c876', label: '#344936' },
+  ghost: { ring: '#4e365f', fill: '#9470b8', label: '#644181' },
+  red: { ring: '#874743', fill: '#f3a69a' },
+  frozen: { ring: '#426783', fill: '#c2e2e9' },
 };
+const PIXEL_CHILD = [
+  '....................',
+  '.......hhhhhh.......',
+  '.....hhhhhhhhhh.....',
+  '.....hhhhhhhhhh.....',
+  '....hhhhhhhhhhhh....',
+  '....hhhhhhhhhhhh....',
+  '....hhhhhssssssh....',
+  '....hseesssseesh....',
+  '....sseesssseess....',
+  '....sppsssssspps....',
+  '.....sssseessss.....',
+  '........ssss........',
+  '.....##aa######.....',
+  '....#++aaaaa+++#....',
+  '...ss++aa++aa++ss...',
+  '...ss++++++aa++ss...',
+  '...ss++++++aa++ss...',
+  '...ss++++++aa++ss...',
+  '.....llllllllll.....',
+  '.....llllllllll.....',
+  '......sss..sss......',
+  '......sss..sss......',
+  '.....bbbb..bbbb.....',
+  '.....####..####.....',
+];
+const PIXEL_WITCH = [
+  '............###.....',
+  '..........####......',
+  '.........#####......',
+  '........#######.....',
+  '.......#++++++#.....',
+  '.......#++++++#.....',
+  '......#aaaggaaa#....',
+  '...#tttttttttttt#...',
+  '..################..',
+  '.....hssssssssh.....',
+  '.....hsessssesh.....',
+  '.....hppsssspph.....',
+  '....hhssseessshh....',
+  '....hhh######hhh....',
+  '....hh#++++++#hh....',
+  '.....++++gg++++.....',
+  '.....++++++++++.....',
+  '....s#++++++++#s....',
+  '....s#++++++++#s....',
+  '....#++++++++++#....',
+  '....############....',
+  '......aaa..aaa......',
+  '.....bbbb..bbbb.....',
+  '....#####..#####....',
+];
+
+function drawPixelPlayer(x, y, r, ghost, col, now, moving) {
+  const u = r / 12, bob = moving ? Math.sin(now / 90) * u : 0;
+  ctx.fillStyle = '#34493625';
+  ctx.fillRect(x-r*.75, y+r*.75, r*1.5, r*.35);
+  const pattern = ghost ? PIXEL_WITCH : PIXEL_CHILD;
+  const palette = { '#': col.ring, '+': col.fill, h: ghost ? '#b36b48' : '#784d37',
+    s: '#ffd4af', e: '#44383c', p: '#eaa099', a: '#f2bf62',
+    l: '#d7a367', b: '#654433', t: '#ba91d6', g: '#fff0aa' };
+  for (let row = 0; row < pattern.length; row++) {
+    for (let c = 0; c < pattern[row].length; c++) {
+      const color = palette[pattern[row][c]];
+      if (!color) continue;
+      ctx.fillStyle = color;
+      ctx.fillRect(Math.round(x-pattern[0].length*u/2+c*u), Math.round(y-pattern.length*u/2+row*u+bob), Math.ceil(u), Math.ceil(u));
+    }
+  }
+}
+
+// Track rendered movement so local prediction and remote interpolation both
+// leave their exhaust behind the character, including diagonal movement.
+function boostDirection(p, now) {
+  const dx = p.dx - (p.jetLastX ?? p.dx), dy = p.dy - (p.jetLastY ?? p.dy);
+  const distance = Math.hypot(dx, dy);
+  if (distance > .04) {
+    p.jetDX = dx / distance; p.jetDY = dy / distance; p.jetMovedAt = now;
+  }
+  p.jetLastX = p.dx; p.jetLastY = p.dy;
+  return {
+    dx: p.jetDX ?? 0, dy: p.jetDY ?? -1,
+    thrust: Math.max(.3, 1 - (now - (p.jetMovedAt ?? -1000)) / 180),
+  };
+}
+
+function drawBoostJet(x, y, r, direction, now, seed) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(Math.atan2(-direction.dy, -direction.dx));
+  // Square layers preserve the pixel style, with a soft yellow light outside.
+  const tick = Math.floor(now / 65) + seed;
+  const u = Math.max(1, r * .2);
+  const length = (5 + tick % 3) * direction.thrust;
+  ctx.shadowColor = '#ffdb42'; ctx.shadowBlur = r * .85;
+  for (let i = Math.ceil(length); i >= 0; i--) {
+    const half = Math.max(.5, Math.round(2 * (1 - i / (length + 1))));
+    ctx.globalAlpha = .3 + .55 * (1 - i / (length + 1));
+    ctx.fillStyle = i > length * .65 ? '#efb52e' : '#ffda45';
+    ctx.fillRect(r * .5 + i * u, -half * u, u + 1, half * u * 2);
+  }
+  ctx.globalAlpha = .95;
+  ctx.fillStyle = '#fff5a5';
+  ctx.fillRect(r * .5, -u, Math.max(u, length * u * .6), u * 2);
+  ctx.fillStyle = '#fffde1';
+  ctx.fillRect(r * .5, -u * .5, Math.max(u, length * u * .3), u);
+  // Small glowing pixels drift away from the exhaust tip.
+  if (direction.thrust > .35) {
+    for (let i = 0; i < 3; i++) {
+      const phase = ((now / 240 + i / 3 + seed * .17) % 1 + 1) % 1;
+      ctx.globalAlpha = (1 - phase) * .6;
+      ctx.fillStyle = '#f6ca3f';
+      const size = u * (1 - phase * .5);
+      ctx.fillRect(r * .6 + length * u + phase * r, (i - 1) * u * 1.5, size, size);
+    }
+  }
+  ctx.restore();
+}
 
 function draw(now) {
   const { s, ox, oy, A, dpr } = view;
@@ -449,9 +635,11 @@ function draw(now) {
 
   for (const b of st.bullets.values()) {
     ctx.save();
-    ctx.shadowColor = b.ghost ? '#b48cff' : '#8fe9ff'; ctx.shadowBlur = 14 * dpr;
-    ctx.fillStyle = b.ghost ? '#e2ceff' : '#d8f8ff';
-    ctx.beginPath(); ctx.arc(X(b.dx), Y(b.dy), Math.max(3 * dpr, st.P.bulletR * s), 0, Math.PI * 2); ctx.fill();
+    ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0;
+    const br = Math.max(3 * dpr, st.P.bulletR * s);
+    ctx.fillStyle = b.ghost ? '#78549d' : '#426783';
+    ctx.fillRect(X(b.dx)-br, Y(b.dy)-br, br*2, br*2);
+    ctx.fillStyle = '#fffdf6'; ctx.fillRect(X(b.dx)-br*.4, Y(b.dy)-br*.4, br*.8, br*.8);
     ctx.restore();
   }
 
@@ -465,25 +653,28 @@ function draw(now) {
     const x = X(p.dx), y = Y(p.dy), r = radius(f) * s;
     const base = ghost ? COLORS.ghost : COLORS.human;
     const col = f & F_RED ? COLORS.red : f & F_FROZEN ? COLORS.frozen : base;
-    ctx.save();
-    if (f & F_BOOST) { ctx.shadowColor = '#ffd400'; ctx.shadowBlur = r * 1.2; }
-    else if (f & F_RED) { ctx.shadowColor = '#ff2b36'; ctx.shadowBlur = r * (0.8 + 0.4 * Math.sin(now / 150)); }
-    ctx.fillStyle = col.ring;
-    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
-    ctx.restore();
-    ctx.fillStyle = col.fill;
-    ctx.beginPath(); ctx.arc(x, y, r * 0.72, 0, Math.PI * 2); ctx.fill();
-    if (f & F_FROZEN) drawFlake(x, y, r * 0.55, '#5cc8ff', Math.max(1, r * 0.09));
-    ctx.font = `600 ${fs}px "Source Sans 3", "Segoe UI", sans-serif`;
+    const jet = boostDirection(p, now);
+    if (st.playing && (f & F_BOOST) && !(f & (F_RED | F_FROZEN))) {
+      drawBoostJet(x, y, r, jet, now, id);
+    }
+    drawPixelPlayer(x, y, r, ghost, col, now,
+      !(f & (F_RED | F_FROZEN)) && (id === st.me ? inputVector().some(Boolean) : Math.hypot(p.x-p.dx,p.y-p.dy) > .3));
+    if (f & F_FROZEN) drawFlake(x, y, r * 0.55, '#426783', Math.max(1, r * 0.09));
+    if (f & F_RED) {
+      ctx.fillStyle = '#874743';
+      ctx.fillRect(x-r*.12, y-r*.5, r*.24, r*.65);
+      ctx.fillRect(x-r*.12, y+r*.3, r*.24, r*.2);
+    }
+    ctx.font = `700 ${fs}px "PingFang TC", system-ui, sans-serif`;
     ctx.fillStyle = base.label;
     ctx.fillText(st.names.get(id) || '', x, y - r - fs * 0.25);
     if (id === st.me) {
       const ty = y - r - fs * 1.3, tw = fs * 0.75;
-      ctx.fillStyle = '#ffd400';
+      ctx.fillStyle = '#7d5d25';
       ctx.beginPath(); ctx.moveTo(x - fs * 1.2 - tw / 2, ty - tw * 0.9); ctx.lineTo(x - fs * 1.2 + tw / 2, ty - tw * 0.9);
       ctx.lineTo(x - fs * 1.2, ty); ctx.closePath(); ctx.fill();
       ctx.textAlign = 'left';
-      ctx.fillText('YOU', x - fs * 1.2 + tw * 0.6, ty + fs * 0.05);
+      ctx.fillText('你', x - fs * 1.2 + tw * 0.6, ty + fs * 0.05);
       ctx.textAlign = 'center';
     }
   }
@@ -494,9 +685,11 @@ function drawItem(x, y, r, it, now) {
   const pop = Math.min(1, age * 4), pulse = 1 + 0.07 * Math.sin(now / 180);
   const R = r * pop * pulse;
   ctx.save();
-  ctx.shadowColor = it.kind === ITEM_SPEED ? '#ffd400' : '#8fe9ff'; ctx.shadowBlur = R;
-  ctx.fillStyle = it.kind === ITEM_SPEED ? '#ffcf33' : '#a9e9ff';
-  ctx.beginPath(); ctx.arc(x, y, R, 0, Math.PI * 2); ctx.fill();
+  ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0;
+  ctx.fillStyle = it.kind === ITEM_SPEED ? '#ac812e' : '#426783';
+  ctx.fillRect(x-R, y-R, R*2, R*2);
+  ctx.fillStyle = it.kind === ITEM_SPEED ? '#f6d778' : '#c2e2e9';
+  ctx.fillRect(x-R*.78, y-R*.78, R*1.56, R*1.56);
   ctx.restore();
   if (it.kind === ITEM_SPEED) {   // lightning bolt
     ctx.fillStyle = '#6a3c00';
@@ -520,8 +713,58 @@ function drawFlake(x, y, r, color, lw) {
 
 // ---- HUD + main loop -----------------------------------------------------------------------
 
+// Derive every badge from the server snapshot; multiple effects may coexist.
+function playerStatus(flags) {
+  if (!(flags & F_ALIVE)) return [{ kind: 'out', label: '出局' }];
+  const status = [{ kind: 'alive', label: '存活' }];
+  if (flags & F_FROZEN) status.push({ kind: 'frozen', label: '冰凍中' });
+  if (flags & F_BOOST) status.push({ kind: 'boost', label: '加速中' });
+  if (flags & F_RED) status.push({ kind: 'red', label: '紅燈保護' });
+  return status;
+}
+
+let lastRosterKey = '';
+function updatePlayerPanels() {
+  if (touch) return;
+  const entries = [...st.players].map(([id,p]) => [id,st.names.get(id) || '玩家',p.flags]);
+  const key = JSON.stringify([st.me,entries]);
+  if (key === lastRosterKey) return;
+  lastRosterKey = key;
+  for (const ghost of [true,false]) {
+    const team = entries.filter(([, ,flags]) => !!(flags & F_GHOST) === ghost);
+    const prefix = ghost ? 'witch' : 'child';
+    const alive = team.filter(([, ,flags]) => flags & F_ALIVE).length;
+    $(prefix+'Summary').textContent = `${alive} / ${team.length} 存活`;
+    const list = $(prefix+'Roster');
+    list.textContent = '';
+    for (const [id,name,flags] of team) {
+      const li = document.createElement('li');
+      li.className = 'status-player' + (id === st.me ? ' is-me' : '') + (!(flags & F_ALIVE) ? ' is-out' : '');
+      const title = document.createElement('div');
+      title.className = 'status-player-name';
+      const nick = document.createElement('span');
+      nick.className = 'status-nick';
+      nick.textContent = /^Bot_\d+$/.test(name) ? `機器人 ${name.split('_')[1]}` : name;
+      title.append(nick);
+      if (id === st.me) {
+        const me = document.createElement('span');
+        me.className = 'status-me'; me.textContent = '你'; title.append(me);
+      }
+      const badges = document.createElement('div');
+      badges.className = 'status-badges';
+      for (const { kind,label } of playerStatus(flags)) {
+        const badge = document.createElement('span');
+        badge.className = 'status-badge status-' + kind;
+        badge.textContent = label; badges.append(badge);
+      }
+      li.append(title,badges); list.append(li);
+    }
+  }
+}
+
 let lastTimer = '', lastCount = '';
 function updateHud(now) {
+  updatePlayerPanels();
   const left = Math.max(0, Math.ceil((st.endAt - now) / 1000));
   const t = st.playing ? `${String(Math.floor(left / 60)).padStart(2, '0')}:${String(left % 60).padStart(2, '0')}` : lastTimer;
   if (t !== lastTimer) {
@@ -530,7 +773,7 @@ function updateHud(now) {
   }
   let alive = 0;
   for (const p of st.players.values()) if (!(p.flags & F_GHOST) && p.flags & F_ALIVE) alive++;
-  const c = `Human ${alive}/${st.totalHumans}`;
+  const c = `存活 ${alive} / ${st.totalHumans}`;
   if (c !== lastCount) $('humanCount').textContent = lastCount = c;
   const me = st.players.get(st.me);
   $('redBtn').classList.toggle('on', !!(me && me.flags & F_RED));
