@@ -258,8 +258,23 @@ body:not(.touch) .player-panel {
   padding: 14px 12px;
 }
 .witch-panel { left: 12px; }
+body:not(.touch) .witch-panel { bottom: calc(18px + var(--player-panel-width, 180px) + 12px); }
 .child-panel { right: 12px; }
 body:not(.touch) .witch-panel { border-color: #ad95c4; box-shadow: 3px 4px 0 #d5c7e1; }
+.minimap-panel { display: none; }
+body:not(.touch) .minimap-panel {
+  display: block;
+  position: absolute;
+  left: 12px;
+  bottom: 18px;
+  width: var(--player-panel-width, 180px);
+  height: var(--player-panel-width, 180px);
+  border: 2px solid #8da278;
+  background: #fffdf3;
+  box-shadow: 3px 4px 0 #b5c49d;
+  padding: 6px;
+}
+#minimap { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
 .player-panel-heading {
   display: flex; align-items: center; gap: 10px;
   border-bottom: 1px dashed #c7cfb8;
@@ -291,6 +306,8 @@ body:not(.touch) .witch-panel { border-color: #ad95c4; box-shadow: 3px 4px 0 #d5
 .status-red { background: #fbe0d8; color: #a04f49; border-color: #e1a79a; }
 @media (max-height: 600px) {
   body:not(.touch) .player-panel { top: 10px; bottom: 10px; padding: 10px 8px; }
+  body:not(.touch) .witch-panel { bottom: calc(10px + var(--player-panel-width, 180px) + 10px); }
+  body:not(.touch) .minimap-panel { bottom: 10px; }
   .player-panel-heading { padding-bottom: 8px; margin-bottom: 8px; }
   .status-roster { gap: 6px; }
   .status-player { padding: 7px; }

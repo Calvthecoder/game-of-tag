@@ -14,11 +14,42 @@ const ERRORS = {
 };
 // Keep in sync with WALLS_REL in server/game.py: [cx, cy, halfW, halfH, round] as arena fractions.
 const WALLS_REL = [
-  [0.500, 0.194, 0.080, 0.000, 0.027],
-  [0.500, 0.806, 0.080, 0.000, 0.027],
-  [0.194, 0.500, 0.000, 0.080, 0.027],
-  [0.806, 0.500, 0.000, 0.080, 0.027],
-  [0.500, 0.500, 0.027, 0.027, 0.027],
+  [0.297, 0.141, 0.010, 0.041, 0.006],
+  [0.703, 0.141, 0.010, 0.041, 0.006],
+  [0.422, 0.203, 0.010, 0.072, 0.006],
+  [0.578, 0.203, 0.010, 0.072, 0.006],
+  [0.266, 0.172, 0.010, 0.010, 0.006],
+  [0.734, 0.172, 0.010, 0.010, 0.006],
+  [0.172, 0.281, 0.010, 0.025, 0.006],
+  [0.500, 0.266, 0.057, 0.010, 0.006],
+  [0.828, 0.281, 0.010, 0.025, 0.006],
+  [0.125, 0.297, 0.025, 0.010, 0.006],
+  [0.391, 0.297, 0.010, 0.010, 0.006],
+  [0.609, 0.297, 0.010, 0.010, 0.006],
+  [0.875, 0.297, 0.025, 0.010, 0.006],
+  [0.297, 0.391, 0.010, 0.010, 0.006],
+  [0.703, 0.391, 0.010, 0.010, 0.006],
+  [0.203, 0.422, 0.072, 0.010, 0.006],
+  [0.797, 0.422, 0.072, 0.010, 0.006],
+  [0.266, 0.516, 0.010, 0.072, 0.006],
+  [0.734, 0.516, 0.010, 0.072, 0.006],
+  [0.188, 0.578, 0.057, 0.010, 0.006],
+  [0.812, 0.578, 0.057, 0.010, 0.006],
+  [0.297, 0.609, 0.010, 0.010, 0.006],
+  [0.703, 0.609, 0.010, 0.010, 0.006],
+  [0.141, 0.703, 0.041, 0.010, 0.006],
+  [0.391, 0.703, 0.010, 0.010, 0.006],
+  [0.609, 0.703, 0.010, 0.010, 0.006],
+  [0.859, 0.703, 0.041, 0.010, 0.006],
+  [0.172, 0.734, 0.010, 0.010, 0.006],
+  [0.500, 0.734, 0.088, 0.010, 0.006],
+  [0.828, 0.734, 0.010, 0.010, 0.006],
+  [0.422, 0.812, 0.010, 0.057, 0.006],
+  [0.578, 0.812, 0.010, 0.057, 0.006],
+  [0.281, 0.828, 0.025, 0.010, 0.006],
+  [0.719, 0.828, 0.025, 0.010, 0.006],
+  [0.297, 0.875, 0.010, 0.025, 0.006],
+  [0.703, 0.875, 0.010, 0.025, 0.006],
 ];
 
 const $ = id => document.getElementById(id);
@@ -160,6 +191,8 @@ function onStart(dv) {
     if (!(flags & F_GHOST)) st.totalHumans++;
   }
   st.ammo = 0; updateAmmo();
+  view.panPtr = null;
+  cv.style.cursor = '';
   st.endAt = performance.now() + secs * 1000;
   st.playing = true;
   $('result').hidden = true;
@@ -173,6 +206,8 @@ function onStart(dv) {
 
 function onOver(winner) {
   st.playing = false;
+  view.panPtr = null;
+  cv.style.cursor = '';
   const me = st.players.get(st.me);
   const mine = me ? (me.flags & F_GHOST ? 1 : 0) : -1;
   $('resultTitle').textContent = winner ? '巫婆大獲全勝！' : '小朋友逃脫成功！';
@@ -379,8 +414,62 @@ function smooth(dt) {
 
 // ---- rendering ---------------------------------------------------------------------------
 
+const VIEW_SIDE = 800;
 const cv = $('cv'), ctx = cv.getContext('2d');
-const view = { dpr: 1, s: 1, ox: 0, oy: 0, A: 0, bg: null };
+const mm = $('minimap'), mctx = mm.getContext('2d');
+const view = { dpr: 1, s: 1, ox: 0, oy: 0, A: 0, bg: null, bgScale: 1, camX: 0, camY: 0, panPtr: null, panLastX: 0, panLastY: 0 };
+
+function viewSide() { return Math.min(VIEW_SIDE, st.side || VIEW_SIDE); }
+
+function isSpectating() {
+  const me = st.players.get(st.me);
+  return st.screen === 'game' && st.playing && !!(me && !(me.flags & F_ALIVE));
+}
+
+function clampCam(x, y) {
+  const maxCam = Math.max(0, st.side - viewSide());
+  return [Math.min(Math.max(x, 0), maxCam), Math.min(Math.max(y, 0), maxCam)];
+}
+
+function updateCamera() {
+  if (isSpectating()) {
+    [view.camX, view.camY] = clampCam(view.camX, view.camY);
+    return;
+  }
+  const vs = viewSide();
+  const me = st.players.get(st.me);
+  const cx = me ? me.dx : st.side / 2;
+  const cy = me ? me.dy : st.side / 2;
+  [view.camX, view.camY] = clampCam(cx - vs / 2, cy - vs / 2);
+}
+
+cv.addEventListener('pointerdown', e => {
+  if (!isSpectating() || view.panPtr !== null) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  view.panPtr = e.pointerId;
+  view.panLastX = e.clientX;
+  view.panLastY = e.clientY;
+  cv.setPointerCapture(e.pointerId);
+  cv.style.cursor = 'grabbing';
+});
+cv.addEventListener('pointermove', e => {
+  if (e.pointerId !== view.panPtr) return;
+  if (!isSpectating()) { view.panPtr = null; cv.style.cursor = ''; return; }
+  const dx = (e.clientX - view.panLastX) * view.dpr;
+  const dy = (e.clientY - view.panLastY) * view.dpr;
+  view.panLastX = e.clientX;
+  view.panLastY = e.clientY;
+  [view.camX, view.camY] = clampCam(view.camX - dx / view.s, view.camY - dy / view.s);
+});
+function stopPan(e) {
+  if (e && e.pointerId !== undefined && e.pointerId !== view.panPtr) return;
+  view.panPtr = null;
+  cv.style.cursor = isSpectating() ? 'grab' : '';
+}
+for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  cv.addEventListener(ev, stopPan);
+}
+addEventListener('blur', () => stopPan());
 
 function layout() {
   const r = $('stage').getBoundingClientRect();
@@ -396,8 +485,13 @@ function layout() {
   const sideSpace = (r.width - view.A / view.dpr) / 2;
   const showInfo = !touch && sideSpace >= 176 && r.height >= 240;
   $('stage').style.setProperty('--player-panel-width', `${Math.floor(Math.min(240, sideSpace - 28))}px`);
-  $('witchPanel').hidden = $('childPanel').hidden = !showInfo;
-  view.s = view.A / st.side;
+  $('witchPanel').hidden = $('childPanel').hidden = $('minimapPanel').hidden = !showInfo;
+  if (showInfo) {
+    const mr = mm.getBoundingClientRect();
+    const ms = Math.max(1, Math.round(mr.width));
+    if (mm.width !== ms || mm.height !== ms) { mm.width = ms; mm.height = ms; }
+  }
+  view.s = view.A / viewSide();
   view.ox = (w - view.A) / 2;
   view.oy = (h - view.A) / 2;
   view.bg = renderArena();
@@ -423,20 +517,18 @@ function roundRect(c, x, y, w, h, r) {
 
 // The arena never changes during a round, so draw it once to an offscreen canvas.
 function renderArena() {
+  const bgScale = Math.min(view.s, 2048 / st.side);
+  view.bgScale = bgScale;
+  const bgSize = Math.max(1, Math.round(st.side * bgScale));
   const off = document.createElement('canvas');
-  off.width = cv.width; off.height = cv.height;
-  const c = off.getContext('2d'), { A, ox, oy } = view;
-  const bw = A * 0.018;
+  off.width = bgSize; off.height = bgSize;
+  const c = off.getContext('2d');
   c.imageSmoothingEnabled = false;
-  c.fillStyle = '#acbc8e';
-  c.fillRect(ox-bw+5, oy-bw+7, A+bw*2, A+bw*2);
-  c.fillStyle = '#49613c';
-  c.fillRect(ox-bw, oy-bw, A+bw*2, A+bw*2);
-  c.fillStyle = '#e0eac2'; c.fillRect(ox, oy, A, A);
-  const tile = A/20;
+  c.fillStyle = '#e0eac2'; c.fillRect(0, 0, bgSize, bgSize);
+  const tile = bgSize / 20;
   for (let row=0; row<20; row++) {
     for (let col=0; col<20; col++) {
-      const x = ox+col*tile, y = oy+row*tile, u = tile/12;
+      const x = col*tile, y = row*tile, u = tile/12;
       if ((row+col)%2===0) {
         c.fillStyle = '#dce6bb'; c.fillRect(x,y,tile,tile);
       }
@@ -455,14 +547,69 @@ function renderArena() {
       }
     }
   }
-  st.walls.forEach((wall,index) => drawBushWall(c,wall,index));
+  drawBoundaryTerrain(c, bgSize, bgScale);
+  st.walls.forEach((wall,index) => drawBushWall(c,wall,index,bgScale));
   return off;
+}
+
+// Distinct dirt, cobblestone, and wooden fence posts along the 4 arena edges
+// give an unmistakable visual cue before players reach the outer wall.
+function drawBoundaryTerrain(c, bgSize, s) {
+  const band = Math.max(6, Math.round(36 * s));
+  const rim = Math.max(3, Math.round(14 * s));
+  const step = Math.max(8, Math.round(50 * s));
+  const px = Math.max(2, Math.round(4 * s));
+
+  // Inner worn dirt path along all 4 edges
+  c.fillStyle = '#d4c394';
+  c.fillRect(0, 0, bgSize, band);
+  c.fillRect(0, bgSize - band, bgSize, band);
+  c.fillRect(0, band, band, bgSize - band * 2);
+  c.fillRect(bgSize - band, band, band, bgSize - band * 2);
+
+  // Subtle inner edge line separating grass and boundary path
+  c.fillStyle = '#9c875a';
+  c.fillRect(band - 1, band - 1, bgSize - band * 2 + 2, 1);
+  c.fillRect(band - 1, bgSize - band, bgSize - band * 2 + 2, 1);
+  c.fillRect(band - 1, band, 1, bgSize - band * 2);
+  c.fillRect(bgSize - band, band, 1, bgSize - band * 2);
+
+  // Outer earth/stone rim
+  c.fillStyle = '#745f47';
+  c.fillRect(0, 0, bgSize, rim);
+  c.fillRect(0, bgSize - rim, bgSize, rim);
+  c.fillRect(0, rim, rim, bgSize - rim * 2);
+  c.fillRect(bgSize - rim, rim, rim, bgSize - rim * 2);
+
+  // Cobblestone & fence post accents along the perimeter
+  for (let pos = Math.round(step / 2); pos < bgSize - step / 2; pos += step) {
+    // Top & bottom fence posts + pebbles
+    for (const yPost of [rim - px, bgSize - rim - px * 2]) {
+      c.fillStyle = '#5b432b';
+      c.fillRect(pos - px, yPost, px * 2, px * 3);
+      c.fillStyle = '#8b6944';
+      c.fillRect(pos - px, yPost, px * 2, px);
+    }
+    c.fillStyle = '#c2af7e';
+    c.fillRect(pos + Math.round(step * 0.4), Math.round((rim + band) / 2), px, px);
+    c.fillRect(pos + Math.round(step * 0.4), bgSize - Math.round((rim + band) / 2) - px, px, px);
+
+    // Left & right fence posts + pebbles
+    for (const xPost of [rim - px, bgSize - rim - px * 2]) {
+      c.fillStyle = '#5b432b';
+      c.fillRect(xPost, pos - px, px * 3, px * 2);
+      c.fillStyle = '#8b6944';
+      c.fillRect(xPost, pos - px, px, px * 2);
+    }
+    c.fillStyle = '#c2af7e';
+    c.fillRect(Math.round((rim + band) / 2), pos + Math.round(step * 0.4), px, px);
+    c.fillRect(bgSize - Math.round((rim + band) / 2) - px, pos + Math.round(step * 0.4), px, px);
+  }
 }
 
 // Chunky leaf pixels follow the existing solid collider. Small edge notches
 // create a jagged hedge silhouette; no smooth ellipse or rounded path is drawn.
-function drawBushWall(c, [cx,cy,hx,hy,rr], variant) {
-  const { s,ox,oy } = view;
+function drawBushWall(c, [cx,cy,hx,hy,rr], variant, s) {
   const w = (hx+rr)*2, h = (hy+rr)*2, unit = rr/8;
   const cols = Math.ceil(w/unit), rows = Math.ceil(h/unit);
   const pw = w/cols, ph = h/rows, x0 = cx-w/2, y0 = cy-h/2;
@@ -492,8 +639,8 @@ function drawBushWall(c, [cx,cy,hx,hy,rr], variant) {
       else if (edge<unit*2 && dy<0) shade=3;
       if (dy>h*.31 && shade>1) shade--;
       c.fillStyle=colors[shade];
-      const x=Math.round(ox+(x0+col*pw)*s), y=Math.round(oy+(y0+row*ph)*s);
-      const ex=Math.round(ox+(x0+(col+1)*pw)*s), ey=Math.round(oy+(y0+(row+1)*ph)*s);
+      const x=Math.round((x0+col*pw)*s), y=Math.round((y0+row*ph)*s);
+      const ex=Math.round((x0+(col+1)*pw)*s), ey=Math.round((y0+(row+1)*ph)*s);
       c.fillRect(x,y,ex-x,ey-y);
     }
   }
@@ -624,12 +771,75 @@ function drawBoostJet(x, y, r, direction, now, seed) {
   ctx.restore();
 }
 
+function drawMinimap() {
+  if ($('minimapPanel').hidden || !st.P) return;
+  const ms = mm.width;
+  if (ms <= 0) return;
+  const scale = ms / st.side;
+  mctx.imageSmoothingEnabled = false;
+  mctx.fillStyle = '#e0eac2';
+  mctx.fillRect(0, 0, ms, ms);
+  // Subtle bush walls
+  mctx.fillStyle = '#8fad73';
+  for (const [cx, cy, hx, hy, rr] of st.walls) {
+    const x = Math.round((cx - hx - rr) * scale);
+    const y = Math.round((cy - hy - rr) * scale);
+    const w = Math.max(1, Math.round((hx + rr) * 2 * scale));
+    const h = Math.max(1, Math.round((hy + rr) * 2 * scale));
+    mctx.fillRect(x, y, w, h);
+  }
+  // Current 500x500 viewport frame
+  const vs = viewSide();
+  mctx.strokeStyle = 'rgba(73, 97, 60, 0.45)';
+  mctx.lineWidth = 1;
+  mctx.strokeRect(
+    Math.round(view.camX * scale) + 0.5,
+    Math.round(view.camY * scale) + 0.5,
+    Math.max(1, Math.round(vs * scale) - 1),
+    Math.max(1, Math.round(vs * scale) - 1)
+  );
+  // Items: 1 pixel each (speed = yellow, freeze ammo = blue)
+  for (const it of st.items.values()) {
+    const ix = Math.min(ms - 1, Math.max(0, Math.round(it.x * scale)));
+    const iy = Math.min(ms - 1, Math.max(0, Math.round(it.y * scale)));
+    mctx.fillStyle = it.kind === ITEM_SPEED ? '#e6b822' : '#2b6cb0';
+    mctx.fillRect(ix, iy, 1, 1);
+  }
+  // Players (including bots): 4x4 (16 pixels) with dark border and 2x2 (4 pixels) light center
+  const order = [...st.players.entries()].sort((a, b) => (a[0] === st.me) - (b[0] === st.me));
+  for (const [, p] of order) {
+    if (!(p.flags & F_ALIVE)) continue;
+    const ghost = p.flags & F_GHOST;
+    const bx = Math.min(ms - 4, Math.max(0, Math.round(p.dx * scale) - 2));
+    const by = Math.min(ms - 4, Math.max(0, Math.round(p.dy * scale) - 2));
+    mctx.fillStyle = ghost ? '#4e365f' : '#344936';
+    mctx.fillRect(bx, by, 4, 4);
+    mctx.fillStyle = ghost ? '#b894dc' : '#91c876';
+    mctx.fillRect(bx + 1, by + 1, 2, 2);
+  }
+}
+
 function draw(now) {
   const { s, ox, oy, A, dpr } = view;
   ctx.clearRect(0, 0, cv.width, cv.height);
-  if (view.bg) ctx.drawImage(view.bg, 0, 0);
   if (!st.P) return;
-  const X = x => ox + x * s, Y = y => oy + y * s;
+  updateCamera();
+  const { camX, camY, bgScale } = view;
+  const bw = A * 0.018;
+  ctx.fillStyle = '#acbc8e';
+  ctx.fillRect(ox - bw + 5, oy - bw + 7, A + bw * 2, A + bw * 2);
+  ctx.fillStyle = '#49613c';
+  ctx.fillRect(ox - bw, oy - bw, A + bw * 2, A + bw * 2);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(ox, oy, A, A);
+  ctx.clip();
+  if (view.bg) {
+    const sw = viewSide() * bgScale;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(view.bg, camX * bgScale, camY * bgScale, sw, sw, ox, oy, A, A);
+  }
+  const X = x => ox + (x - camX) * s, Y = y => oy + (y - camY) * s;
 
   for (const it of st.items.values()) drawItem(X(it.x), Y(it.y), st.P.itemR * s, it, now);
 
@@ -677,6 +887,82 @@ function draw(now) {
       ctx.fillText('你', x - fs * 1.2 + tw * 0.6, ty + fs * 0.05);
       ctx.textAlign = 'center';
     }
+  }
+  drawBoundaryCue();
+  ctx.restore();
+  drawMinimap();
+}
+
+function drawBoundaryCue() {
+  const me = st.players.get(st.me);
+  if (!me || !(me.flags & F_ALIVE)) return;
+  const { ox, oy, A } = view;
+  const warnDist = 120;
+  const depth = Math.max(10, A * 0.045);
+  const edges = [
+    [me.dx, ox, oy, depth, A, 1, 0],
+    [st.side - me.dx, ox + A - depth, oy, depth, A, -1, 0],
+    [me.dy, ox, oy, A, depth, 0, 1],
+    [st.side - me.dy, ox, oy + A - depth, A, depth, 0, -1],
+  ];
+  for (const [dist, x, y, w, h, gx, gy] of edges) {
+    if (dist >= warnDist) continue;
+    const alpha = Math.max(0, Math.min(1, 1 - dist / warnDist)) * 0.42;
+    const grad = gx
+      ? ctx.createLinearGradient(gx > 0 ? x : x + w, y, gx > 0 ? x + w : x, y)
+      : ctx.createLinearGradient(x, gy > 0 ? y : y + h, x, gy > 0 ? y + h : y);
+    grad.addColorStop(0, `rgba(214, 96, 62, ${alpha.toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(214, 96, 62, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(x, y, w, h);
+  }
+}
+
+function drawMinimap() {
+  if ($('minimapPanel').hidden || !st.P) return;
+  const ms = mm.width;
+  if (ms <= 0) return;
+  const scale = ms / st.side;
+  mctx.imageSmoothingEnabled = false;
+  mctx.fillStyle = '#e0eac2';
+  mctx.fillRect(0, 0, ms, ms);
+  // Subtle bush walls
+  mctx.fillStyle = '#8fad73';
+  for (const [cx, cy, hx, hy, rr] of st.walls) {
+    const x = Math.round((cx - hx - rr) * scale);
+    const y = Math.round((cy - hy - rr) * scale);
+    const w = Math.max(1, Math.round((hx + rr) * 2 * scale));
+    const h = Math.max(1, Math.round((hy + rr) * 2 * scale));
+    mctx.fillRect(x, y, w, h);
+  }
+  // Current 500x500 viewport frame
+  const vs = viewSide();
+  mctx.strokeStyle = 'rgba(73, 97, 60, 0.45)';
+  mctx.lineWidth = 1;
+  mctx.strokeRect(
+    Math.round(view.camX * scale) + 0.5,
+    Math.round(view.camY * scale) + 0.5,
+    Math.max(1, Math.round(vs * scale) - 1),
+    Math.max(1, Math.round(vs * scale) - 1)
+  );
+  // Items: 1 pixel each (speed = yellow, freeze ammo = blue)
+  for (const it of st.items.values()) {
+    const ix = Math.min(ms - 1, Math.max(0, Math.round(it.x * scale)));
+    const iy = Math.min(ms - 1, Math.max(0, Math.round(it.y * scale)));
+    mctx.fillStyle = it.kind === ITEM_SPEED ? '#e6b822' : '#2b6cb0';
+    mctx.fillRect(ix, iy, 1, 1);
+  }
+  // Players (including bots): 4x4 (16 pixels) with dark border and 2x2 (4 pixels) light center
+  const order = [...st.players.entries()].sort((a, b) => (a[0] === st.me) - (b[0] === st.me));
+  for (const [, p] of order) {
+    if (!(p.flags & F_ALIVE)) continue;
+    const ghost = p.flags & F_GHOST;
+    const bx = Math.min(ms - 4, Math.max(0, Math.round(p.dx * scale) - 2));
+    const by = Math.min(ms - 4, Math.max(0, Math.round(p.dy * scale) - 2));
+    mctx.fillStyle = ghost ? '#4e365f' : '#344936';
+    mctx.fillRect(bx, by, 4, 4);
+    mctx.fillStyle = ghost ? '#b894dc' : '#91c876';
+    mctx.fillRect(bx + 1, by + 1, 2, 2);
   }
 }
 
@@ -777,7 +1063,9 @@ function updateHud(now) {
   if (c !== lastCount) $('humanCount').textContent = lastCount = c;
   const me = st.players.get(st.me);
   $('redBtn').classList.toggle('on', !!(me && me.flags & F_RED));
-  $('spectate').hidden = !(st.playing && me && !(me.flags & F_ALIVE));
+  const spectating = isSpectating();
+  $('spectate').hidden = !spectating;
+  cv.style.cursor = view.panPtr !== null ? 'grabbing' : (spectating ? 'grab' : '');
 }
 
 let lastFrame = performance.now();
