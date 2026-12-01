@@ -3,10 +3,10 @@
 // Talks the binary protocol in server/protocol.py, predicts its own movement locally
 // (the server validates it), smooths everyone else, and draws the arena on a canvas.
 
-const C_CREATE = 0x01, C_JOIN = 0x02, C_START = 0x03, C_PING = 0x04, C_ADD_BOT = 0x05, C_REMOVE_BOT = 0x06, C_POS = 0x10, C_RED = 0x11, C_SHOOT = 0x12;
+const C_CREATE = 0x01, C_JOIN = 0x02, C_START = 0x03, C_PING = 0x04, C_ADD_BOT = 0x05, C_REMOVE_BOT = 0x06, C_POS = 0x10, C_RED = 0x11, C_SHOOT = 0x12, C_TRAP = 0x13; // place slow trap
 const S_ROOM = 0x81, S_ERROR = 0x82, S_START = 0x83, S_SNAP = 0x84, S_ITEM = 0x85,
-  S_SETPOS = 0x86, S_OVER = 0x87, S_PONG = 0x88, S_AMMO = 0x89;
-const F_GHOST = 1, F_ALIVE = 2, F_RED = 4, F_FROZEN = 8, F_BOOST = 16;
+  S_SETPOS = 0x86, S_OVER = 0x87, S_PONG = 0x88, S_AMMO = 0x89, S_TRAP = 0x8A, S_TRAP_READY = 0x8B; // trap events and team readiness
+const F_GHOST = 1, F_ALIVE = 2, F_RED = 4, F_FROZEN = 8, F_BOOST = 16, F_SLOW = 32; // bit 5 = slow
 const ITEM_SPEED = 0;
 const ERRORS = {
   1: '找不到房間，請確認號碼', 2: '這場遊戲已經開始囉', 3: '房間已滿',
@@ -64,6 +64,8 @@ const st = {
   players: new Map(),   // id -> {flags, x, y (latest), dx, dy (drawn)}
   items: new Map(),     // id -> {kind, x, y}
   bullets: new Map(),   // id -> {x, y, dx, dy}
+  traps: new Map(),     // team/id -> {ghost, x, y, born}
+  trapReady: [true, true], // team 0 = humans, 1 = ghosts
   ammo: 0, endAt: 0, totalHumans: 0, winner: -1,
   posDirty: false, lastSend: 0,
   corrections: 0,       // server position corrections received (should stay ~0 when moving normally)
@@ -156,6 +158,15 @@ function onMessage(dv) {
         });
       } else st.items.delete(dv.getUint8(2));
       break;
+    case S_TRAP: // spawn/remove a trap using its team ID
+      if (dv.getUint8(1)) {
+        const team = dv.getUint8(2);
+        st.traps.set(team, { ghost: !!team, x: unq(dv.getUint16(3, true)), y: unq(dv.getUint16(5, true)), born: performance.now() });
+      } else st.traps.delete(dv.getUint8(2));
+      break;
+    case S_TRAP_READY: // server-owned team cooldown state
+      st.trapReady[dv.getUint8(1)] = !!dv.getUint8(2);
+      break;
     case S_SETPOS: {
       const me = st.players.get(st.me);
       if (me) { me.x = me.dx = unq(dv.getUint16(1, true)); me.y = me.dy = unq(dv.getUint16(3, true)); }
@@ -176,11 +187,13 @@ function onStart(dv) {
   const secs = dv.getUint16(1, true), k = dv.getUint8(3);
   const f = [];
   for (let i = 0; i < k; i++) f.push(dv.getFloat32(4 + i * 4, true));
-  const [side, unit, playerR, boostSize, itemR, bulletR, hSpd, gSpd, hBoost, gBoost] = f;
+  // Trap settings follow the original ten f32 values in S_START.
+  const [side, unit, playerR, boostSize, itemR, bulletR, hSpd, gSpd, hBoost, gBoost, trapR = 0, slowFactor = 1, trapArm = 0.5, trapLife = 8, trapCooldown = 12, slowDuration = 1.5] = f;
   st.side = side;
-  st.P = { unit, playerR, boostSize, itemR, bulletR, hSpd, gSpd, hBoost, gBoost };
+  st.P = { unit, playerR, boostSize, itemR, bulletR, hSpd, gSpd, hBoost, gBoost, trapR, slowFactor, trapArm, trapLife, trapCooldown, slowDuration };
   st.walls = WALLS_REL.map(w => w.map(v => v * side));
   st.players.clear(); st.items.clear(); st.bullets.clear();
+  st.traps.clear(); st.trapReady = [true, true]; // reset for the new round
   let off = 4 + k * 4;
   const n = dv.getUint8(off++);
   st.totalHumans = 0;
@@ -206,6 +219,7 @@ function onStart(dv) {
 
 function onOver(winner) {
   st.playing = false;
+  st.traps.clear(); // remove remaining trap graphics at round end
   view.panPtr = null;
   cv.style.cursor = '';
   const me = st.players.get(st.me);
@@ -288,6 +302,7 @@ addEventListener('keydown', e => {
   keys.add(e.code);
   if (e.code === 'KeyQ' && !e.repeat) op(C_RED);
   if (e.code === 'KeyE' && !e.repeat) op(C_SHOOT);
+  if (e.code === 'KeyR' && !e.repeat) requestTrap(); // keyboard trap skill
   if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
 });
 addEventListener('keyup', e => keys.delete(e.code));
@@ -332,6 +347,35 @@ document.addEventListener('visibilitychange', () => {
 });
 $('redBtn').addEventListener('pointerdown', e => { e.preventDefault(); op(C_RED); });
 $('fireBtn').addEventListener('pointerdown', e => { e.preventDefault(); op(C_SHOOT); });
+$('trapBtn').addEventListener('pointerdown', e => { e.preventDefault(); requestTrap(); }); // touch trap skill
+
+// Local availability preview; the server still validates each request.
+function trapStatus(me) {
+  if (!st.playing || !st.P || !st.P.trapR || !me || !(me.flags & F_ALIVE)) return '不可使用';
+  if (me.flags & (F_RED | F_FROZEN)) return '不可使用';
+  if (!st.trapReady[Number(!!(me.flags & F_GHOST))]) return '冷卻中';
+
+  const r = st.P.trapR; // match the server placement boundary and wall checks
+  if (me.x < r || me.y < r || me.x > st.side - r || me.y > st.side - r) return '位置受限';
+
+  for (const [cx, cy, hx, hy, rr] of st.walls) {
+    const dx = me.x - Math.min(Math.max(me.x, cx - hx), cx + hx);
+    const dy = me.y - Math.min(Math.max(me.y, cy - hy), cy + hy);
+    if (dx * dx + dy * dy < (r + rr) ** 2) return '位置受限';
+  }
+  return '可使用';
+}
+
+// Send the existing position first, then the one-byte trap request.
+function requestTrap() {
+  const me = st.players.get(st.me);
+  if (trapStatus(me) !== '可使用') return;
+  if (st.posDirty) {  // flush our current position before the placement request
+    sendPos(me.x, me.y);
+    st.posDirty = false; st.lastSend = performance.now();
+  }
+  op(C_TRAP);
+}
 
 // ---- join / lobby buttons ------------------------------------------------------------------
 
@@ -368,7 +412,8 @@ $('againBtn').addEventListener('click', () => { $('result').hidden = true; rende
 function radius(flags) { return st.P.playerR * (flags & F_BOOST ? st.P.boostSize : 1); }
 function speed(flags) {
   const P = st.P, g = flags & F_GHOST;
-  return (flags & F_BOOST ? (g ? P.gBoost : P.hBoost) : (g ? P.gSpd : P.hSpd)) * P.unit;
+  if (flags & F_BOOST) return (g ? P.gBoost : P.hBoost) * P.unit; // boost overrides slow
+  return (g ? P.gSpd : P.hSpd) * P.unit * (flags & F_SLOW ? P.slowFactor : 1);
 }
 function pushOut(x, y, r) {
   for (const [cx, cy, hx, hy, rr] of st.walls) {
@@ -840,7 +885,7 @@ function draw(now) {
     ctx.drawImage(view.bg, camX * bgScale, camY * bgScale, sw, sw, ox, oy, A, A);
   }
   const X = x => ox + (x - camX) * s, Y = y => oy + (y - camY) * s;
-
+  for (const trap of st.traps.values()) drawTrap(X(trap.x), Y(trap.y), st.P.trapR * s, trap, now); // below players
   for (const it of st.items.values()) drawItem(X(it.x), Y(it.y), st.P.itemR * s, it, now);
 
   for (const b of st.bullets.values()) {
@@ -870,6 +915,10 @@ function draw(now) {
     drawPixelPlayer(x, y, r, ghost, col, now,
       !(f & (F_RED | F_FROZEN)) && (id === st.me ? inputVector().some(Boolean) : Math.hypot(p.x-p.dx,p.y-p.dy) > .3));
     if (f & F_FROZEN) drawFlake(x, y, r * 0.55, '#426783', Math.max(1, r * 0.09));
+    if (f & F_SLOW) { // slow indicator under the player
+      ctx.save(); ctx.strokeStyle = '#a56520'; ctx.lineWidth = Math.max(2, r * .13);
+      ctx.beginPath(); ctx.ellipse(x, y + r * .72, r, r * .32, 0, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+    }
     if (f & F_RED) {
       ctx.fillStyle = '#874743';
       ctx.fillRect(x-r*.12, y-r*.5, r*.24, r*.65);
@@ -952,6 +1001,11 @@ function drawMinimap() {
     mctx.fillStyle = it.kind === ITEM_SPEED ? '#e6b822' : '#2b6cb0';
     mctx.fillRect(ix, iy, 1, 1);
   }
+  // Mark both teams' traps on the minimap.
+  for (const trap of st.traps.values()) {
+    mctx.fillStyle = trap.ghost ? '#78549d' : '#a56520';
+    mctx.fillRect(Math.round(trap.x * scale) - 1, Math.round(trap.y * scale) - 1, 3, 3);
+  }
   // Players (including bots): 4x4 (16 pixels) with dark border and 2x2 (4 pixels) light center
   const order = [...st.players.entries()].sort((a, b) => (a[0] === st.me) - (b[0] === st.me));
   for (const [, p] of order) {
@@ -964,6 +1018,21 @@ function drawMinimap() {
     mctx.fillStyle = ghost ? '#b894dc' : '#91c876';
     mctx.fillRect(bx + 1, by + 1, 2, 2);
   }
+}
+// Draw a visible trap with a dashed outline while it is arming.
+function drawTrap(x, y, r, trap, now) {
+  const armed = now - trap.born >= st.P.trapArm * 1000;
+  ctx.save();
+  ctx.globalAlpha = armed ? 1 : .55;
+  const color = trap.ghost ? '#78549d' : '#a56520';
+  ctx.fillStyle = trap.ghost ? '#b894dc55' : '#efba5555';
+  ctx.strokeStyle = color; ctx.lineWidth = Math.max(1.5, r * .08);
+  ctx.setLineDash(armed ? [] : [r * .22, r * .16]);
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath(); ctx.moveTo(x-r*.45,y-r*.45); ctx.lineTo(x+r*.45,y+r*.45);
+  ctx.moveTo(x-r*.45,y+r*.45); ctx.lineTo(x+r*.45,y-r*.45); ctx.stroke();
+  ctx.restore();
 }
 
 function drawItem(x, y, r, it, now) {
@@ -1005,6 +1074,7 @@ function playerStatus(flags) {
   const status = [{ kind: 'alive', label: '存活' }];
   if (flags & F_FROZEN) status.push({ kind: 'frozen', label: '冰凍中' });
   if (flags & F_BOOST) status.push({ kind: 'boost', label: '加速中' });
+  if (flags & F_SLOW) status.push({ kind: 'slow', label: '減速中' }); // roster status
   if (flags & F_RED) status.push({ kind: 'red', label: '紅燈保護' });
   return status;
 }
@@ -1063,6 +1133,10 @@ function updateHud(now) {
   if (c !== lastCount) $('humanCount').textContent = lastCount = c;
   const me = st.players.get(st.me);
   $('redBtn').classList.toggle('on', !!(me && me.flags & F_RED));
+  const trapState = trapStatus(me); // keep keyboard hint and touch button in sync
+  $('trapStatus').textContent = trapState;
+  $('trapBtn').textContent = trapState === '可使用' ? '陷阱' : trapState;
+  $('trapBtn').disabled = trapState !== '可使用';
   const spectating = isSpectating();
   $('spectate').hidden = !spectating;
   cv.style.cursor = view.panPtr !== null ? 'grabbing' : (spectating ? 'grab' : '');
