@@ -20,6 +20,7 @@ C_REMOVE_BOT = 0x06  # host only, removes the newest bot
 C_POS = 0x10     # [x u16][y u16]  own position (client-predicted, server-validated)
 C_RED = 0x11     # enter red light
 C_SHOOT = 0x12   # fire a freeze bullet
+C_TRAP = 0X13
 
 # server -> client
 S_ROOM = 0x81    # [room u32][you u8][host u8][playing u8][n u8] n x ([id u8][name_len u8][name])
@@ -32,11 +33,13 @@ S_SETPOS = 0x86  # [x u16][y u16]  server correction of your own position
 S_OVER = 0x87    # [winner u8]  1 = ghosts, 0 = humans
 S_PONG = 0x88    # [seq u16]
 S_AMMO = 0x89    # [count u8]
+S_TRAP = 0x8A
+S_TRAP_READY = 0x88
 
 E_NO_ROOM, E_IN_GAME, E_FULL, E_NEED_PLAYERS, E_NOT_HOST = 1, 2, 3, 4, 5
 
 # player flag bits (S_START / S_SNAP)
-F_GHOST, F_ALIVE, F_RED, F_FROZEN, F_BOOST = 1, 2, 4, 8, 16
+F_GHOST, F_ALIVE, F_RED, F_FROZEN, F_BOOST, F_SLOW = 1, 2, 4, 8, 16, 32
 
 _WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
