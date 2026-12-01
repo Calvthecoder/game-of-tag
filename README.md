@@ -21,6 +21,7 @@ The server prints a `same Wi-Fi` address (e.g. `http://192.168.1.23:8000`). Phon
 | Move | WASD / arrow keys | joystick |
 | Red light (humans) | Q | red button |
 | Freeze bullet | E | snowflake button |
+| Slow trap (both teams) | R | trap button |
 
 ## Bots
 
@@ -40,7 +41,7 @@ Open `http://localhost:8000/?touch` on a computer to see the phone controls.
 ## Tests
 
 ```bash
-python3 tests/test_game.py   # 24 end-to-end tests against a real server (~20 s)
+python3 tests/test_game.py   # rule tests and end-to-end tests against a real server
 ```
 
 ## Files
