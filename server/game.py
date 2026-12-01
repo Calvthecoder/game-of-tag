@@ -339,7 +339,7 @@ class Game:
             if self._try_trap(p, old_x, old_y):
                 return
         if not ok or abs(p.x - x) > 1 or abs(p.y - y) > 1:
-
+                self._correct(p)
     def red_light(self, pid):
         p = self.players.get(pid)
         if p and not p.ghost and p.alive and not p.red:
