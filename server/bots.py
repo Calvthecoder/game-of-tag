@@ -14,7 +14,7 @@ import time
 
 from game import DT, push_out, scaled_walls
 from protocol import (C_CREATE, C_JOIN, C_PING, C_POS, C_RED, C_SHOOT, C_START, F_ALIVE, F_BOOST,
-                      F_FROZEN, F_GHOST, F_RED, S_AMMO, S_ERROR, S_ITEM, S_OVER, S_PONG, S_ROOM,
+                      F_FROZEN, F_GHOST, F_RED, F_SLOW, S_AMMO, S_ERROR, S_ITEM, S_OVER, S_PONG, S_ROOM,
                       S_SETPOS, S_SNAP, S_START, open_ws, pack_name, ws_frame, ws_read)
 
 
@@ -78,6 +78,7 @@ class Bot:
             f = struct.unpack_from(f"<{k}f", d, 4)
             self.side, self.unit, self.r, self.boost_size = f[0], f[1], f[2], f[3]
             self.speeds = f[6:10]
+            self.slow_factor = f[11] if k > 11 else 1.0  # S_START slow multiplier
             self.walls = scaled_walls(self.side)
             off = 4 + 4 * k
             n = d[off]
@@ -173,6 +174,8 @@ class Bot:
                 continue
             boost = bool(fl & F_BOOST)
             v = self.speeds[(2 if boost else 0) + (1 if ghost else 0)] * self.unit * DT
+            if not boost and fl & F_SLOW:  # match the server-validated slow speed
+                v *= self.slow_factor
             a = math.atan2(dy, dx) + random.uniform(-0.4, 0.4)
             r = self.r * (self.boost_size if boost else 1)
             nx, ny = push_out(x + math.cos(a) * v, y + math.sin(a) * v, r, self.walls, self.side)
