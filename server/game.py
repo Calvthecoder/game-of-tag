@@ -7,8 +7,8 @@ import math
 import random
 import struct
 
-from protocol import (F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED,
-                      S_AMMO, S_ITEM, S_SETPOS, S_SNAP, S_START)
+from protocol import (F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, F_SLOW,
+                      S_AMMO, S_ITEM, S_SETPOS, S_SNAP, S_START, S_TRAP, S_TRAP_READY)
 
 TICK_HZ = 60
 DT = 1.0 / TICK_HZ
@@ -22,6 +22,12 @@ BULLET_R = 9.0
 BULLET_HOMING = 0.5         # spec 2.6: seconds of target tracking
 BULLET_SPLIT_DELAY = 0.03   # spec 2.6: ghost bullets split after this
 BULLET_LIFE = 4.0
+TRAP_R = 32.0              # trap radius in world units
+TRAP_ARM_TIME = 0.5         # seconds before the trap becomes active
+TRAP_LIFE = 8.0             # seconds from placement until expiration
+TRAP_COOLDOWN = 12.0        # shared cooldown per team, in seconds
+SLOW_FACTOR = 0.75          # multiply normal speed by 0.75 (25% slower)
+SLOW_DURATION = 1.5         # seconds of slow after triggering
 MAX_ITEMS = 8               # not in the spec; keeps the map from filling up
 MIN_PLAYERS = 4
 MAX_PLAYERS = 32
@@ -167,6 +173,7 @@ class Player:
         self.red = False
         self.frozen_until = 0.0
         self.boost_until = 0.0
+        self.slow_until = 0.0  # game time at which slow expires
         self.ammo = 0
         self.x = self.y = 0.0
         self.face = (0.0, -1.0)
@@ -186,7 +193,14 @@ class Bullet:
         self.split = 0
         self.split_at = 0.0
 
-
+class Trap:
+    """A single-use area hazard; its team is also its wire ID (0 or 1)."""
+    def __init__(self, ghost, x, y, t):
+        self.ghost = ghost
+        self.x, self.y = x, y
+        self.arm_at = t + TRAP_ARM_TIME  # first active game time
+        self.die_at = t + TRAP_LIFE      # expiration game time
+      
 class Game:
     def __init__(self, members, rng=random):
         """members: list of (player id, name)."""
@@ -204,6 +218,8 @@ class Game:
         self.t = 0.0
         self.items = {}           # id -> (type, x, y)
         self.bullets = []
+        self.traps = {}           # bool team -> Trap (at most one per team)
+        self.trap_cd_until = {False: 0.0, True: 0.0}  # humans, ghosts -> next ready time
         self._item_id = 0
         self._bullet_id = 0
         self._had_bullets = False
@@ -225,14 +241,23 @@ class Game:
 
     def frozen(self, p):
         return p.frozen_until > self.t
-
+      
+    def slowed(self, p):
+        """Boosted or eliminated players are never slowed."""
+        return p.alive and p.slow_until > self.t and not self.boosted(p)
+      
     def radius(self, p):
         return PLAYER_R * (BOOST_SIZE if self.boosted(p) else 1)
 
     def speed(self, p, grace=0.0):
         """grace: keep counting a boost that ended this many seconds ago (the client hears late)."""
         b = self.bal
-        if p.boost_until + grace > self.t:
+        # Active boost overrides slow; expired-boost grace must not override slow.
+        if self.boosted(p):
+            v = b["ghost_boost_speed"] if p.ghost else b["human_boost_speed"]
+        elif self.slowed(p):
+            v = (b["ghost_speed"] if p.ghost else b["human_speed"]) * SLOW_FACTOR
+        elif p.boost_until + grace > self.t:
             v = b["ghost_boost_speed"] if p.ghost else b["human_boost_speed"]
         else:
             v = b["ghost_speed"] if p.ghost else b["human_speed"]
@@ -240,7 +265,8 @@ class Game:
 
     def flags(self, p):
         return ((F_GHOST if p.ghost else 0) | (F_ALIVE if p.alive else 0) | (F_RED if p.red else 0)
-                | (F_FROZEN if self.frozen(p) else 0) | (F_BOOST if self.boosted(p) else 0))
+                | (F_FROZEN if self.frozen(p) else 0) | (F_BOOST if self.boosted(p) else 0)
+                | (F_SLOW if self.slowed(p) else 0))
 
     def _touching(self, a, b):
         r = self.radius(a) + self.radius(b)
@@ -305,12 +331,14 @@ class Game:
         p.allow = max(0.0, p.allow - dist)
         steps = int(math.hypot(dx, dy) / PLAYER_R) + 1   # sub-steps so a burst can't tunnel through a wall
         r = PLAYER_R   # base size: a client that hasn't heard about its boost yet must not be corrected
-        nx, ny = p.x, p.y
         for _ in range(steps):
-            nx, ny = push_out(nx + dx / steps, ny + dy / steps, r, self.walls, self.side)
-        p.x, p.y = nx, ny
-        if not ok or abs(nx - x) > 1 or abs(ny - y) > 1:
-            self._correct(p)
+            old_x, old_y = p.x, p.y
+            p.x, p.y = push_out(p.x + dx / steps, p.y + dy / steps, r, self.walls, self.side)
+            # Check the entire accepted sub-step, not only the final packet position.
+            # Stop the remaining pre-slow movement budget on a hit.
+            if self._try_trap(p, old_x, old_y):
+                return
+        if not ok or abs(p.x - x) > 1 or abs(p.y - y) > 1:
 
     def red_light(self, pid):
         p = self.players.get(pid)
@@ -334,7 +362,74 @@ class Game:
             b.split = 4 if humans >= 5 * ghosts else 3
             b.split_at = self.t + BULLET_SPLIT_DELAY
         self.bullets.append(b)
+    def place_trap(self, pid):
+        """Validate a one-byte request; use only the server-known position."""
+        p = self.players.get(pid)
+        if self.winner is not None or p is None or not p.alive or p.red or self.frozen(p):
+            return
+        team = p.ghost  # False = humans, True = ghosts
+        if team in self.traps or self.t < self.trap_cd_until[team]:
+            return
 
+        # Keep the entire visible trap inside the arena and outside walls.
+        if not (TRAP_R <= p.x <= self.side - TRAP_R and TRAP_R <= p.y <= self.side - TRAP_R):
+            return
+        if hits_wall(p.x, p.y, TRAP_R, self.walls):
+            return
+
+        self.traps[team] = Trap(team, p.x, p.y, self.t)
+        self.trap_cd_until[team] = self.t + TRAP_COOLDOWN
+
+        # Broadcast the 7-byte spawn packet and the team cooldown state.
+        self.out.append((None, struct.pack("<BBBHH", S_TRAP, 1, int(team), self.q(p.x), self.q(p.y))))
+        self.out.append((None, bytes([S_TRAP_READY, int(team), 0])))
+
+    def _remove_trap(self, team):
+        """Remove a trap once and broadcast its team ID."""
+        if self.traps.pop(team, None) is not None:
+            self.out.append((None, bytes([S_TRAP, 0, int(team)])))
+
+    def _try_trap(self, p, old_x=None, old_y=None):
+        """Test the enemy trap against a point or the accepted movement segment."""
+        if self.winner is not None or not p.alive or p.red or self.frozen(p) or self.boosted(p) or self.slowed(p):
+            return False
+
+        team = not p.ghost  # only enemy traps can trigger
+        trap = self.traps.get(team)
+        if trap is None or not trap.arm_at <= self.t < trap.die_at:
+            return False
+
+        if old_x is None:
+            old_x, old_y = p.x, p.y
+
+        dx, dy = p.x - old_x, p.y - old_y
+        d2 = dx * dx + dy * dy
+
+        # Project the trap center onto the accepted movement segment.
+        u = min(1.0, max(0.0, ((trap.x - old_x) * dx + (trap.y - old_y) * dy) / d2)) if d2 else 0.0
+
+        if (old_x + u * dx - trap.x) ** 2 + (old_y + u * dy - trap.y) ** 2 > (TRAP_R + self.radius(p)) ** 2:
+            return False
+
+        p.slow_until = self.t + SLOW_DURATION
+        p.allow = 0.0  # discard any movement budget earned at the old speed
+        self._remove_trap(team)
+        self._correct(p, force=True)
+        return True
+
+    def _update_traps(self):
+        """Expire traps, test stationary players and announce finished cooldowns."""
+        for team, trap in list(self.traps.items()):
+            if self.t >= trap.die_at:
+                self._remove_trap(team)
+
+        for p in self.players.values():
+            self._try_trap(p)
+
+        for team, ready_at in self.trap_cd_until.items():
+            if ready_at and self.t >= ready_at:
+                self.trap_cd_until[team] = 0.0
+                self.out.append((None, bytes([S_TRAP_READY, int(team), 1])))
     def remove(self, pid):
         self.players.pop(pid, None)
 
@@ -439,6 +534,7 @@ class Game:
                     self.out.append((None, struct.pack("<BBB", S_ITEM, 0, iid)))
                     if kind == ITEM_SPEED:
                         p.boost_until = self.t + (self.bal["ghost_boost_time"] if p.ghost else self.bal["human_boost_time"])
+                        p.slow_until = 0.0  # a speed boost immediately clears slow
                     else:
                         p.ammo = min(255, p.ammo + 1)
                         self.out.append((p.id, struct.pack("<BB", S_AMMO, p.ammo)))
@@ -462,6 +558,7 @@ class Game:
             self.next_ammo = self._period(6, 8)
         self._update_bullets()
         self._pickups()
+        self._update_traps()  # check traps after item pickups, before tag contacts
         self._touches()
         self._check_win()
 
@@ -495,7 +592,8 @@ class Game:
     def start_message(self):
         b = self.bal
         floats = (self.side, UNIT_SPEED, PLAYER_R, BOOST_SIZE, ITEM_R, BULLET_R,
-                  b["human_speed"], b["ghost_speed"], b["human_boost_speed"], b["ghost_boost_speed"])
+                  b["human_speed"], b["ghost_speed"], b["human_boost_speed"], b["ghost_boost_speed"],
+                  TRAP_R, SLOW_FACTOR, TRAP_ARM_TIME, TRAP_LIFE, TRAP_COOLDOWN, SLOW_DURATION)  # trap config, f32
         head = struct.pack(f"<BHB{len(floats)}f", S_START, GAME_SECONDS, len(floats), *floats)
         return head + bytes([len(self.players)]) + b"".join(self._player_entry(p) for p in self.players.values())
 
