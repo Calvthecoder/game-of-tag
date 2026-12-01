@@ -16,7 +16,7 @@ import traceback
 import game
 from bots import Bot
 from game import DT, MAX_PLAYERS, MIN_PLAYERS, Game
-from protocol import (C_ADD_BOT, C_CREATE, C_JOIN, C_REMOVE_BOT, C_PING, C_POS, C_RED, C_SHOOT, C_START,
+from protocol import (C_ADD_BOT, C_CREATE, C_JOIN, C_REMOVE_BOT, C_PING, C_POS, C_RED, C_SHOOT, C_START, C_TRAP,
                       E_FULL, E_IN_GAME, E_NEED_PLAYERS, E_NO_ROOM, E_NOT_HOST,
                       S_ERROR, S_OVER, S_PONG, S_ROOM, pack_name, read_name, ws_accept, ws_frame, ws_read)
 
@@ -221,6 +221,9 @@ def on_message(conn, data):
         g.red_light(conn.pid)
     elif op == C_SHOOT:
         g.shoot(conn.pid)
+        
+    elif op == C_TRAP and len(data) == 1:  # opcode only; no client-supplied coordinates
+        g.place_trap(conn.pid)
     room.flush()
 
 
