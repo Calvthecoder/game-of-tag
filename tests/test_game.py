@@ -216,7 +216,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         p = g.players[c.me]
         p.x, p.y = fx * g.side, fy * g.side
         c.pos = [p.x, p.y]
-        async def test_trap_network_sync(self):
+    async def test_trap_network_sync(self):
         """Verify spawn, cooldown, slow and removal over real WebSocket connections."""
         cs, room, g, ghosts, humans = await self.started()
         h, teammate, ghost = humans[0], humans[1], ghosts[0]
