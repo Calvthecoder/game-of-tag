@@ -78,11 +78,11 @@
       <ul id="childRoster" class="status-roster" aria-label="小朋友玩家狀態"></ul>
     </aside>
   </div>
-  <div id="controls" role="group" aria-label="觸控操作：左側移動，右側紅燈與冰凍子彈">
+    <div id="controls" role="group" aria-label="觸控操作：左側移動，右側紅燈、冰凍子彈與減速陷阱"> <!-- touch controls -->
     <div id="stick" aria-label="移動"><b class="arrow up"></b><b class="arrow down"></b><b class="arrow left"></b><b class="arrow right"></b><div id="knob"></div></div>
-    <div class="actions"><button id="redBtn" aria-label="紅燈">停</button><div class="fire-wrap"><button id="fireBtn" aria-label="發射冰凍子彈"><svg viewBox="-50 -50 100 100" aria-hidden="true"><g id="flake" stroke="#426783" stroke-width="5" stroke-linecap="square" fill="none"><path d="M0-38V38M-33-19 33 19M-33 19 33-19"/><path d="M-9-29 0-20 9-29M-9 29 0 20 9 29M-30-6-21-11-23-21M30 6 21 11 23 21M-30 6-21 11-23 21M30-6 21-11 23-21"/></g></svg></button><span id="ammo" class="ammo">x0</span></div></div>
+    <div class="actions"><button id="redBtn" aria-label="紅燈">停</button><div class="fire-wrap"><button id="fireBtn" aria-label="發射冰凍子彈"><svg viewBox="-50 -50 100 100" aria-hidden="true"><g id="flake" stroke="#426783" stroke-width="5" stroke-linecap="square" fill="none"><path d="M0-38V38M-33-19 33 19M-33 19 33-19"/><path d="M-9-29 0-20 9-29M-9 29 0 20 9 29M-30-6-21-11-23-21M30 6 21 11 23 21M-30 6-21 11-23 21M30-6 21-11 23-21"/></g></svg></button><span id="ammo" class="ammo">x0</span></div><!-- slow trap button --><button id="trapBtn" aria-label="放置減速陷阱">陷阱</button></div>
   </div>
-  <div id="keys"><span><kbd>WASD</kbd> / <kbd>↑ ↓ ← →</kbd> 移動</span><span><kbd>Q</kbd> 紅燈</span><span><kbd>E</kbd> 冰凍子彈 <span id="ammoKeys" class="ammo">x0</span></span></div>
+  <div id="keys"><span><kbd>WASD</kbd> / <kbd>↑ ↓ ← →</kbd> 移動</span><span><kbd>Q</kbd> 紅燈</span><span><kbd>E</kbd> 冰凍子彈 <span id="ammoKeys" class="ammo">x0</span></span><!-- slow trap keyboard hint --><span><kbd>R</kbd> 減速陷阱 <span id="trapStatus">可使用</span></span></div>
   <div id="spectate" hidden>被抓到了！拖曳畫面可自由觀戰</div><div id="banner" aria-live="polite"></div>
   <div id="result" hidden><div class="result-card"><span class="eyebrow">ROUND COMPLETE ✦</span><h2 id="resultTitle"></h2><p id="resultSub"></p><button id="againBtn" class="glow-btn">回大廳，再玩一局 ↗</button></div></div>
   <span id="ping"></span>
