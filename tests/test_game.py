@@ -20,10 +20,9 @@ import game  # noqa: E402
 import server  # noqa: E402
 from game import (ITEM_AMMO, ITEM_SPEED, PLAYER_R, WALLS_REL, arena_side, balance, ghost_count,  # noqa: E402
                   hits_wall, push_out, scaled_walls, Game)
-from protocol import (C_ADD_BOT, C_REMOVE_BOT, C_CREATE, C_JOIN, C_POS, C_RED, C_SHOOT, C_START, E_IN_GAME, E_NEED_PLAYERS,  # noqa: E402
-                      E_NO_ROOM, E_NOT_HOST, F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, S_AMMO, S_ERROR,
-                      S_ITEM, S_OVER, S_ROOM, S_SETPOS, S_SNAP, S_START, open_ws, pack_name, ws_frame, ws_read)
-
+from protocol import (C_ADD_BOT, C_REMOVE_BOT, C_CREATE, C_JOIN, C_POS, C_RED, C_SHOOT, C_START, C_TRAP, E_IN_GAME, E_NEED_PLAYERS,  # noqa: E402
+                      E_NO_ROOM, E_NOT_HOST, F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, F_SLOW, S_AMMO, S_ERROR,
+                      S_ITEM, S_OVER, S_ROOM, S_SETPOS, S_SNAP, S_START, S_TRAP, S_TRAP_READY, open_ws, pack_name, ws_frame, ws_read)
 
 class Client:
     """Headless player. Tracks what a browser would know."""
@@ -71,6 +70,8 @@ class Client:
             f = struct.unpack_from(f"<{k}f", d, 4)
             self.side, self.unit, self.r, self.boost_size = f[:4]
             self.speeds = f[6:10]
+            self.slow_factor = f[11] if k > 11 else 1.0  # S_START slow multiplier
+            self.traps, self.trap_ready = {}, [True, True]  # per-round trap state
             self.walls = scaled_walls(self.side)
             off = 4 + 4 * k
             self.flags, self.seen, self.items, self.ammo, self.winner = {}, {}, {}, 0, None
@@ -95,6 +96,15 @@ class Client:
                 self.items[d[2]] = d[3]
             else:
                 self.items.pop(d[2], None)
+        elif op == S_TRAP:  # mirror the browser trap event decoder
+            if d[1]:
+                team, x, y = struct.unpack_from("<BHH", d, 2)
+                self.traps[team] = (x / 65535 * self.side, y / 65535 * self.side)
+            else:
+                self.traps.pop(d[2], None)
+        elif op == S_TRAP_READY:  # team readiness broadcast
+            self.trap_ready[d[1]] = bool(d[2])
+
         elif op == S_OVER:
             self.winner = d[1]
 
@@ -111,7 +121,8 @@ class Client:
 
     def speed(self):
         fl = self.my_flags
-        return self.speeds[(2 if fl & F_BOOST else 0) + (1 if fl & F_GHOST else 0)] * self.unit
+        v = self.speeds[(2 if fl & F_BOOST else 0) + (1 if fl & F_GHOST else 0)] * self.unit
+        return v * self.slow_factor if fl & F_SLOW and not fl & F_BOOST else v  # boost has priority
 
     async def walk(self, tx, ty, max_seconds=5.0, jitter=True, stop_at=None):
         """Move toward (tx, ty) exactly like client/game.js: real frame times, local collision, 5-byte POS."""
@@ -205,6 +216,33 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         p = g.players[c.me]
         p.x, p.y = fx * g.side, fy * g.side
         c.pos = [p.x, p.y]
+        async def test_trap_network_sync(self):
+        """Verify spawn, cooldown, slow and removal over real WebSocket connections."""
+        cs, room, g, ghosts, humans = await self.started()
+        h, teammate, ghost = humans[0], humans[1], ghosts[0]
+        self.place(g, h, .5, .5)
+        self.place(g, teammate, .5, .4)
+        self.place(g, ghost, .5, .65)
+        h.send(bytes([C_TRAP, 255]))
+        await asyncio.sleep(.05)
+        self.assertFalse(g.traps)
+        h.send(bytes([C_TRAP]))
+        await until(lambda: all(0 in c.traps and not c.trap_ready[0] for c in cs), what="trap broadcast")
+        self.assertAlmostEqual(cs[0].traps[0][0], g.side / 2, delta=.02)
+        teammate.send(bytes([C_TRAP]))
+        self.place(g, h, .1, .1)
+        self.place(g, teammate, .5, .5)
+        await asyncio.sleep(game.TRAP_ARM_TIME + .1)
+        self.assertIn(False, g.traps)
+        self.assertFalse(g.slowed(g.players[teammate.me]))
+        self.place(g, teammate, .1, .2)
+        self.place(g, ghost, .5, .55)
+        await until(lambda: all(0 not in c.traps and c.flags[ghost.me] & F_SLOW for c in cs), what="slow and removal broadcast")
+        self.assertAlmostEqual(ghost.speed(), game.UNIT_SPEED * game.SLOW_FACTOR)
+        await until(lambda: all(not c.flags[ghost.me] & F_SLOW for c in cs), what="slow expires")
+        self.assertFalse(ghost.trap_ready[0])
+        g.trap_cd_until[False] = g.t + game.DT
+        await until(lambda: all(c.trap_ready[0] for c in cs), what="team cooldown broadcast")
 
     # ---- lobby ------------------------------------------------------------------------------
 
@@ -455,6 +493,77 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
 
 
 class RulesTest(unittest.TestCase):
+    def trap_game(self):
+        """Stage one human and one ghost in a wall-free area."""
+        g = Game([(i, "p") for i in range(4)], random.Random(1))
+        h = next(p for p in g.players.values() if not p.ghost)
+        ghost = next(p for p in g.players.values() if p.ghost)
+        h.x, h.y = 500, 500
+        ghost.x, ghost.y = 500, 550
+        return g, h, ghost
+
+    def test_trap_restricted_placement(self):
+        """Reject invalid states, invalid locations and finished rounds."""
+        g, h, ghost = self.trap_game()
+        for attr, value, reset in [("red", True, False), ("alive", False, True), ("frozen_until", 10, 0)]:
+            setattr(h, attr, value)
+            g.place_trap(h.id)
+            self.assertFalse(g.traps)
+            setattr(h, attr, reset)
+        h.x = 10
+        g.place_trap(h.id)
+        self.assertFalse(g.traps)
+        h.x = 500
+        g.winner = 0
+        g.place_trap(h.id)
+        self.assertFalse(g.traps)
+        g.winner = None
+        g.place_trap(h.id)
+        g.place_trap(ghost.id)
+        self.assertEqual(set(g.traps), {False, True})
+
+    def test_trap_arm_immunity_and_expiration(self):
+        """Check arming, boost/freeze immunity, single use and team cooldown."""
+        g, h, ghost = self.trap_game()
+        g.place_trap(h.id)
+        self.assertFalse(g._try_trap(ghost))
+        g.t = game.TRAP_ARM_TIME
+        ghost.boost_until = g.t + 1
+        self.assertFalse(g._try_trap(ghost))
+        self.assertIn(False, g.traps)
+        ghost.boost_until = 0
+        ghost.frozen_until = g.t + 1
+        self.assertFalse(g._try_trap(ghost))
+        ghost.frozen_until = 0
+        self.assertTrue(g._try_trap(ghost))
+        self.assertNotIn(False, g.traps)
+        self.assertTrue(g.flags(ghost) & F_SLOW)
+        self.assertEqual(ghost.allow, 0)
+        g.place_trap(h.id)
+        self.assertFalse(g.traps)
+        g.t = ghost.slow_until
+        self.assertFalse(g.slowed(ghost))
+        g.t = game.TRAP_COOLDOWN
+        g._update_traps()
+        g.place_trap(h.id)
+        g.t += game.TRAP_LIFE
+        g._update_traps()
+        self.assertFalse(g.traps)
+
+    def test_trap_swept_collision_and_boost_clears(self):
+        """Check a crossing movement segment and cancellation by a speed boost."""
+        g, h, ghost = self.trap_game()
+        g.place_trap(h.id)
+        g.t = game.TRAP_ARM_TIME
+        ghost.x, ghost.y = 600, 550
+        self.assertTrue(g._try_trap(ghost, 400, 550))
+        self.assertAlmostEqual(g.speed(ghost, grace=.3), game.UNIT_SPEED * game.SLOW_FACTOR)
+        g.items[1] = (ITEM_SPEED, ghost.x, ghost.y)
+        g._pickups()
+        self.assertEqual(ghost.slow_until, 0)
+        self.assertTrue(g.boosted(ghost))
+        self.assertFalse(g.flags(ghost) & F_SLOW)
+
     def test_ghost_count(self):
         self.assertEqual([ghost_count(n) for n in (4, 8, 9, 14, 15, 20, 21, 26, 27)], [1, 1, 2, 2, 3, 3, 4, 4, 5])
 
