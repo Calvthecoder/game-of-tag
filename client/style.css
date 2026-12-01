@@ -312,3 +312,47 @@ body:not(.touch) .minimap-panel {
   .status-roster { gap: 6px; }
   .status-player { padding: 7px; }
 }
+
+/* Slow trap: fit three controls on narrow touch displays. */
+#trapBtn {
+  width: clamp(44px, 13vw, 58px);
+  aspect-ratio: 1;
+  background: #f6d778;
+  border: 3px solid #a56520;
+  box-shadow: 3px 4px 0 #a56520;
+  font-weight: 900;
+  font-size: 12px;
+  touch-action: none;
+}
+
+#trapBtn:disabled {
+  opacity: .55;
+  box-shadow: none;
+}
+
+#trapBtn:active:not(:disabled) {
+  transform: translateY(3px);
+  box-shadow: none;
+}
+
+#trapStatus {
+  font-weight: 800;
+  color: #896521;
+}
+
+.status-slow {
+  background: #f9e1b0;
+  color: #80501c;
+  border-color: #d2a05c;
+}
+
+@media (orientation: portrait) {
+  body.touch .actions { right: 4%; gap: 8px; }
+  body.touch #stick { left: 4%; width: clamp(84px, 27vw, 120px); }
+  body.touch #redBtn { width: clamp(40px, 12vw, 56px); }
+  body.touch #fireBtn { width: clamp(48px, 15vw, 72px); }
+}
+
+@media (orientation: landscape) and (max-height: 500px) {
+  body.touch .actions { flex-direction: row; gap: 8px; }
+}
