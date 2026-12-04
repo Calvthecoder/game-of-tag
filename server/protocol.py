@@ -17,6 +17,9 @@ C_START = 0x03
 C_PING = 0x04    # [seq u16], echoed back as S_PONG
 C_ADD_BOT = 0x05     # host only, in the lobby
 C_REMOVE_BOT = 0x06  # host only, removes the newest bot
+C_ENABLE_RESUME = 0x07  # opt in before creating or joining a room
+C_RESUME = 0x08         # [room u32][private token: 16 bytes]
+C_LEAVE = 0x09          # release the seat, keep the WebSocket open
 C_POS = 0x10     # [x u16][y u16]  own position (client-predicted, server-validated)
 C_RED = 0x11     # enter red light
 C_SHOOT = 0x12   # fire a freeze bullet
@@ -33,10 +36,16 @@ S_SETPOS = 0x86  # [x u16][y u16]  server correction of your own position
 S_OVER = 0x87    # [winner u8]  1 = ghosts, 0 = humans
 S_PONG = 0x88    # [seq u16]
 S_AMMO = 0x89    # [count u8]
-S_TRAP = 0x8A    # [1][team/id u8][x u16][y u16] spawn | [0][team/id u8] remove
+S_TRAP = 0x8A    # [1][team/id u8][x u16][y u16][age ms u16, recovery only] | [0][team/id u8] remove
 S_TRAP_READY = 0x8B  # [team u8][ready u8], team 0 = humans, 1 = ghosts
+S_SESSION = 0x8C     # [grace period ms u16][private token: 16 bytes], sent only to its owner
+S_RESUMED = 0x8D     # [playing u8][tick u32][remaining ms u32][initial human count u8]
+S_LEFT = 0x8E        # acknowledges C_LEAVE
+S_PRESENCE = 0x8F    # [offline player IDs, one u8 each]
 
 E_NO_ROOM, E_IN_GAME, E_FULL, E_NEED_PLAYERS, E_NOT_HOST = 1, 2, 3, 4, 5
+E_RESUME_EXPIRED, E_RESUME_BUSY, E_WAIT_OFFLINE = 6, 7, 8
+RESUME_TOKEN_BYTES = 16
 
 # player flag bits (S_START / S_SNAP)
 F_GHOST, F_ALIVE, F_RED, F_FROZEN, F_BOOST, F_SLOW = 1, 2, 4, 8, 16, 32

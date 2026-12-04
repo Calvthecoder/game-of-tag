@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import os
 import random
+import secrets
 import socket
 import struct
 import traceback
@@ -16,9 +17,12 @@ import traceback
 import game
 from bots import Bot
 from game import DT, MAX_PLAYERS, MIN_PLAYERS, Game
-from protocol import (C_ADD_BOT, C_CREATE, C_JOIN, C_REMOVE_BOT, C_PING, C_POS, C_RED, C_SHOOT, C_START, C_TRAP,
-                      E_FULL, E_IN_GAME, E_NEED_PLAYERS, E_NO_ROOM, E_NOT_HOST,
-                      S_ERROR, S_OVER, S_PONG, S_ROOM, pack_name, read_name, ws_accept, ws_frame, ws_read)
+from protocol import (C_ADD_BOT, C_CREATE, C_ENABLE_RESUME, C_JOIN, C_LEAVE, C_PING, C_POS,
+                      C_RED, C_REMOVE_BOT, C_RESUME, C_SHOOT, C_START, C_TRAP,
+                      E_FULL, E_IN_GAME, E_NEED_PLAYERS, E_NO_ROOM, E_NOT_HOST, E_RESUME_BUSY,
+                      E_RESUME_EXPIRED, E_WAIT_OFFLINE, RESUME_TOKEN_BYTES, S_ERROR, S_LEFT,
+                      S_OVER, S_PONG, S_PRESENCE, S_RESUMED, S_ROOM, S_SESSION, pack_name,
+                      read_name, ws_accept, ws_frame, ws_read)
 
 CLIENT_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "client"))
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -27,6 +31,8 @@ MAX_WRITE_BUFFER = 256 * 1024   # a client this far behind is dropped instead of
 
 rooms = {}
 PORT = 8000   # set in main(); in-process bots connect back to it
+RESUME_SECONDS = 15
+PEER_TIMEOUT_SECONDS = 8  # browser sends an application Ping every two seconds
 
 
 class Conn:
@@ -35,6 +41,10 @@ class Conn:
         self.room = None
         self.pid = None
         self.closed = False
+        self.supports_resume = False
+        self.token = None
+        self.resume_until = 0.0
+        self.expiry = None
 
     def send_frame(self, frame):
         if self.closed or self.writer.transport.is_closing():
@@ -81,6 +91,20 @@ class Room:
         for pid, (_, conn) in self.members.items():
             conn.send(struct.pack("<BIBBBB", S_ROOM, self.code, pid, self.host, self.game is not None,
                                   len(self.members)) + names)
+        self.send_presence()
+
+    def offline_ids(self):
+        return [pid for pid, (_, conn) in self.members.items() if conn.expiry is not None]
+
+    def send_presence(self):
+        payload = bytes([S_PRESENCE, *self.offline_ids()])
+        for _, conn in self.members.values():
+            if conn.supports_resume:
+                conn.send(payload)
+
+    def send_session(self, conn):
+        if conn.token is not None:
+            conn.send(struct.pack("<BH", S_SESSION, round(RESUME_SECONDS * 1000)) + conn.token)
 
     def add(self, name, conn):
         pid = next(i for i in range(MAX_PLAYERS) if i not in self.members)
@@ -91,16 +115,62 @@ class Room:
             unique, k = f"{name}_{k}", k + 1
         self.members[pid] = (unique, conn)
         conn.room, conn.pid = self, pid
+        if conn.supports_resume:
+            conn.token = secrets.token_bytes(RESUME_TOKEN_BYTES)
         if self.host is None:
             self.host = pid
         self.send_info()
+        self.send_session(conn)
+
+    def disconnect(self, conn):
+        if self.game is None or conn.token is None:
+            self.remove(conn)
+            return
+        loop = asyncio.get_running_loop()
+        conn.resume_until = loop.time() + RESUME_SECONDS
+        conn.expiry = loop.call_at(conn.resume_until, self.remove, conn)
+        self.send_presence()
+
+    def resume(self, conn, token):
+        for pid, (name, previous) in self.members.items():
+            if previous.token is None or not secrets.compare_digest(previous.token, token):
+                continue
+            if previous.expiry is None:
+                conn.send(bytes([S_ERROR, E_RESUME_BUSY]))
+                return
+            if asyncio.get_running_loop().time() >= previous.resume_until:
+                self.remove(previous)
+                break
+            previous.expiry.cancel()
+            previous.expiry = previous.room = previous.pid = previous.token = None
+            self.members[pid] = (name, conn)
+            conn.room, conn.pid = self, pid
+            conn.supports_resume, conn.token = True, token
+            self.send_info()
+            self.send_session(conn)
+            if self.game is None:
+                conn.send(struct.pack("<BBIIB", S_RESUMED, 0, 0, 0, 0))
+                return
+            # The room loop cannot interleave writes into this baseline. Live
+            # deltas on the new connection follow S_RESUMED in TCP order.
+            g = self.game
+            for payload in g.resume_messages(pid):
+                conn.send(payload)
+            conn.send(struct.pack("<BBIIB", S_RESUMED, 1, round(g.t / DT), g.remaining_ms(), g.total_humans))
+            return
+        conn.send(bytes([S_ERROR, E_RESUME_EXPIRED]))
 
     def remove(self, conn):
-        self.members.pop(conn.pid, None)
-        conn.room = None
+        if conn.room is not self:
+            return
+        pid = conn.pid
+        self.members.pop(pid, None)
+        if conn.expiry is not None:
+            conn.expiry.cancel()
+        conn.room = conn.pid = conn.token = conn.expiry = None
         if self.game:
-            self.game.remove(conn.pid)
-        self.bots = [b for b in self.bots if b.me != conn.pid]
+            self.game.remove(pid)
+        self.bots = [b for b in self.bots if b.me != pid]
         people = [pid for pid in self.members if pid not in self.bot_pids()]
         if not people:   # only bots left: send them home too
             for b in self.bots:
@@ -111,8 +181,9 @@ class Room:
                 self.task.cancel()
             rooms.pop(self.code, None)
             return
-        if self.host == conn.pid or self.host not in self.members:
-            self.host = min(people or self.members)
+        if self.host not in self.members:
+            online_people = [pid for pid in people if not self.members[pid][1].closed]
+            self.host = min(online_people or people or self.members)
         self.send_info()
 
     def flush(self):
@@ -171,11 +242,25 @@ def new_code():
 def on_message(conn, data):
     op = data[0]
     if op == C_PING:
-        conn.send(bytes([S_PONG]) + data[1:3])
+        if len(data) == 3:
+            conn.send(bytes([S_PONG]) + data[1:])
         return
     room = conn.room
+    if op == C_LEAVE:
+        if room is not None:
+            room.remove(conn)
+        conn.send(bytes([S_LEFT]))
+        return
     if room is None:
-        if op == C_CREATE:
+        if op == C_ENABLE_RESUME:
+            conn.supports_resume = True
+        elif op == C_RESUME and len(data) == 5 + RESUME_TOKEN_BYTES:
+            target = rooms.get(struct.unpack_from("<I", data, 1)[0])
+            if target is None:
+                conn.send(bytes([S_ERROR, E_RESUME_EXPIRED]))
+            else:
+                target.resume(conn, data[5:])
+        elif op == C_CREATE:
             code = new_code()
             rooms[code] = Room(code)
             rooms[code].add(read_name(data, 1), conn)
@@ -209,6 +294,8 @@ def on_message(conn, data):
             conn.send(bytes([S_ERROR, E_NOT_HOST]))
         elif len(room.members) < MIN_PLAYERS:
             conn.send(bytes([S_ERROR, E_NEED_PLAYERS]))
+        elif g is None and room.offline_ids():
+            conn.send(bytes([S_ERROR, E_WAIT_OFFLINE]))
         elif g is None:
             room.start()
         return
@@ -236,8 +323,12 @@ async def serve_ws(reader, writer, headers):
     conn = Conn(writer)
     try:
         while not conn.closed:
-            op, data = await ws_read(reader, 4096)
+            if conn.token is not None:
+                op, data = await asyncio.wait_for(ws_read(reader, 4096), PEER_TIMEOUT_SECONDS)
+            else:
+                op, data = await ws_read(reader, 4096)
             if op == 8:     # close
+                conn.send_frame(ws_frame(data, 8))
                 break
             if op == 9:     # ping
                 conn.send_frame(ws_frame(data, 10))
@@ -246,12 +337,12 @@ async def serve_ws(reader, writer, headers):
                     on_message(conn, data)
                 except (struct.error, IndexError):
                     pass    # malformed message: ignore it
-    except (asyncio.IncompleteReadError, ConnectionError, ValueError):
+    except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, ValueError):
         pass
     finally:
-        if conn.room:
-            conn.room.remove(conn)
         conn.close()
+        if conn.room:
+            conn.room.disconnect(conn)
 
 
 def serve_file(writer, path):
@@ -298,12 +389,16 @@ def lan_ip():
 
 
 async def main():
+    global PORT, RESUME_SECONDS
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--seconds", type=int, default=game.GAME_SECONDS, help="round length (for testing)")
+    ap.add_argument("--resume-seconds", type=int, default=RESUME_SECONDS, help="offline seat retention")
     args = ap.parse_args()
-    global PORT
+    if not 1 <= args.resume_seconds <= 60:
+        ap.error("--resume-seconds must be between 1 and 60")
     PORT = args.port
+    RESUME_SECONDS = args.resume_seconds
     game.GAME_SECONDS = args.seconds
     server = await asyncio.start_server(handle, "0.0.0.0", args.port)
     print(f"線上紅綠燈 server running")

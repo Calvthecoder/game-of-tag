@@ -11,8 +11,10 @@ import math
 import random
 import struct
 import time
+from collections import deque
 
-from game import DT, push_out, scaled_walls
+from game import DT, ITEM_AMMO, ITEM_SPEED, push_out, scaled_walls
+from navigation import arena_navigation
 from protocol import (C_CREATE, C_JOIN, C_PING, C_POS, C_RED, C_SHOOT, C_START, F_ALIVE, F_BOOST,
                       F_FROZEN, F_GHOST, F_RED, F_SLOW, S_AMMO, S_ERROR, S_ITEM, S_OVER, S_PONG, S_ROOM,
                       S_SETPOS, S_SNAP, S_START, open_ws, pack_name, ws_frame, ws_read)
@@ -26,7 +28,7 @@ class Bot:
         self.members = 0
         self.playing = False
         self.players = {}     # id -> [flags, x, y]
-        self.items = {}
+        self.items = {}       # id -> (kind, x, y)
         self.ammo = 0
         self.winner = None
         self.bytes_in = 0
@@ -36,6 +38,8 @@ class Bot:
         self.closed = False
         self.joined = asyncio.Event()
         self.over = asyncio.Event()
+        self.route = deque()
+        self.route_due = 0.0
 
     def send(self, payload):
         self.writer.write(ws_frame(payload, masked=True))
@@ -69,6 +73,14 @@ class Bot:
         op = d[0]
         if op == S_ROOM:
             self.code, self.me, self.host, _, self.members = struct.unpack_from("<IBBBB", d, 1)
+            present = set()
+            offset = 9
+            for _ in range(self.members):
+                present.add(d[offset])
+                offset += 2 + d[offset + 1]
+            for pid in self.players.keys() - present:
+                del self.players[pid]
+                self.route_due = 0.0
             self.joined.set()
         elif op == S_ERROR:
             print(f"{self.name}: server error {d[1]}")
@@ -77,9 +89,10 @@ class Bot:
             secs, k = struct.unpack_from("<HB", d, 1)
             f = struct.unpack_from(f"<{k}f", d, 4)
             self.side, self.unit, self.r, self.boost_size = f[0], f[1], f[2], f[3]
+            self.item_r = f[4]
             self.speeds = f[6:10]
             self.slow_factor = f[11] if k > 11 else 1.0  # S_START slow multiplier
-            self.walls = scaled_walls(self.side)
+            self.walls = tuple(scaled_walls(self.side))
             off = 4 + 4 * k
             n = d[off]
             self.players = {}
@@ -88,6 +101,12 @@ class Bot:
                 self.players[pid] = [fl, x / 65535 * self.side, y / 65535 * self.side]
             self.items, self.ammo, self.winner = {}, 0, None
             self.target = None
+            self.normal_nav = arena_navigation(self.side, self.walls, self.r)
+            self.boosted_nav = arena_navigation(self.side, self.walls, self.r * self.boost_size)
+            self.nav = None
+            self.evading = False
+            self.route.clear()
+            self.route_due = 0.0
             self.playing = True
         elif op == S_SNAP:
             n = d[1]
@@ -99,14 +118,17 @@ class Bot:
                     p[1], p[2] = x / 65535 * self.side, y / 65535 * self.side
         elif op == S_SETPOS:
             x, y = struct.unpack_from("<HH", d, 1)
-            me = self.players[self.me]
-            me[1], me[2] = x / 65535 * self.side, y / 65535 * self.side
+            me = self.players.get(self.me)
+            if me is not None:
+                me[1], me[2] = x / 65535 * self.side, y / 65535 * self.side
+                self.route_due = 0.0
         elif op == S_ITEM:
             if d[1]:
                 iid, kind, x, y = struct.unpack_from("<BBHH", d, 2)
-                self.items[iid] = (x / 65535 * self.side, y / 65535 * self.side)
+                self.items[iid] = (kind, x / 65535 * self.side, y / 65535 * self.side)
             else:
                 self.items.pop(d[2], None)
+            self.route_due = 0.0
         elif op == S_AMMO:
             self.ammo = d[1]
         elif op == S_PONG:
@@ -126,6 +148,91 @@ class Bot:
                 if dd < bd:
                     best, bd = (px, py), dd
         return best, math.sqrt(bd)
+
+    def escape_waypoint(self, position, foe):
+        x, y = position
+        radius = self.nav.radius
+        heading = math.atan2(y - foe[1], x - foe[0])
+        options = {}
+        angles = [base + i * math.pi / 4 for base in (heading, 0) for i in range(8)]
+        for angle in angles:
+            for distance in (145, 75, 35, 15):
+                aim = (x + distance * math.cos(angle), y + distance * math.sin(angle))
+                aim = tuple(min(max(v, radius), self.side - radius) for v in aim)
+                dx, dy = aim[0] - x, aim[1] - y
+                length_squared = dx * dx + dy * dy
+                if length_squared <= 16 or not self.nav.clear(position, aim):
+                    continue
+                # Prefer keeping distance for the entire move, not just its end.
+                fx, fy = foe[0] - x, foe[1] - y
+                closest = max(0, min(1, (fx * dx + fy * dy) / length_squared))
+                separation = (fx - closest * dx) ** 2 + (fy - closest * dy) ** 2
+                options[aim] = (separation, math.dist(aim, foe))
+                break
+        return max(options, key=options.get, default=None)
+
+    def plan(self, position, ghost, foe, evading):
+        nav = self.nav
+        if not nav.clear(position, position):
+            return [push_out(*position, nav.radius, self.walls, self.side)]
+        if evading:
+            way = self.escape_waypoint(position, foe)
+            return [way] if way is not None else []
+
+        # Compare the walking distance to each goal with its value in world units.
+        goals = []
+        for pid, (flags, x, y) in self.players.items():
+            if pid == self.me or not flags & F_ALIVE or flags & F_GHOST or bool(flags & F_RED) == ghost:
+                continue
+            other_r = self.r * self.boost_size if flags & F_BOOST else self.r
+            goals.append(((x, y), nav.radius + other_r, 175 if ghost else 230))
+
+        flags = self.players[self.me][0]
+        speed_value = 155
+        if flags & F_BOOST:
+            speed_value = 45
+        elif flags & F_SLOW:
+            speed_value = 220
+        ammo_value = 180 / (1 + self.ammo)
+        item_reach = nav.radius + self.item_r
+        for kind, x, y in self.items.values():
+            if kind == ITEM_SPEED:
+                goals.append(((x, y), item_reach, speed_value))
+            elif kind == ITEM_AMMO:
+                goals.append(((x, y), item_reach, ammo_value))
+
+        # Only search paths that can beat the best route even in a straight line.
+        candidates = sorted((max(0, math.dist(position, goal) - reach) - value, goal, reach, value)
+                            for goal, reach, value in goals)
+        best_score, best_route = math.inf, None
+        for lower_bound, goal, reach, value in candidates:
+            if lower_bound >= best_score:
+                break
+            route = nav.route(position, goal)
+            if not route or math.dist(route[-1], goal) >= reach:
+                continue
+            distance = math.dist(position, route[0])
+            distance += sum(math.dist(a, b) for a, b in zip(route, route[1:]))
+            score = distance - value
+            if score < best_score:
+                best_score, best_route = score, route
+        if best_route:
+            return best_route
+
+        # Wander between navigable positions once there is no chase, rescue or item.
+        if self.target is not None and math.dist(position, self.target) > 8:
+            route = nav.route(position, self.target)
+            if route:
+                return route
+        for goal in random.sample(nav.waypoints, min(3, len(nav.waypoints))):
+            if math.dist(position, goal) < 24:
+                continue
+            route = nav.route(position, goal)
+            if route:
+                self.target = goal
+                return route
+        self.target = None
+        return []
 
     async def act_loop(self):
         seq = 0
@@ -147,38 +254,41 @@ class Bot:
             enemy = (lambda f: f & F_ALIVE and not f & F_GHOST and not f & F_RED) if ghost else \
                     (lambda f: f & F_ALIVE and f & F_GHOST)
             foe, dist = self.nearest(x, y, enemy)
-            if ghost:
-                goal = foe
-            else:
-                friend, fd = self.nearest(x, y, lambda f: f & F_ALIVE and f & F_RED and not f & F_GHOST)
-                if foe and dist < 70 and random.random() < 0.05:
-                    self.send(bytes([C_RED]))
-                    continue
-                if foe and dist < 220:
-                    goal = (2 * x - foe[0], 2 * y - foe[1])   # run away
-                elif friend:
-                    goal = friend                             # go rescue
-                elif self.items:
-                    goal = min(self.items.values(), key=lambda p: (p[0] - x) ** 2 + (p[1] - y) ** 2)
-                else:
-                    if self.target is None or random.random() < 0.01:
-                        self.target = (random.uniform(0, self.side), random.uniform(0, self.side))
-                    goal = self.target
-            if self.ammo and foe and dist < 350:
-                self.send(bytes([C_SHOOT]))
-            if goal is None:
-                continue
-            dx, dy = goal[0] - x, goal[1] - y
-            d = math.hypot(dx, dy)
-            if d < 1:
-                continue
             boost = bool(fl & F_BOOST)
+            position = (x, y)
+            # Follow the server's base collision radius until a bot that
+            # just boosted has room for its larger body.
+            nav = self.boosted_nav if boost and self.boosted_nav.clear(position, position) else self.normal_nav
+            if self.nav is not nav:
+                self.nav = nav
+                self.route_due = 0.0
+            evading = not ghost and foe is not None and dist < 220
+            if (evading and dist < 70 and random.random() < 0.05 and self.nav.clear(position, foe)
+                    and any(pid != self.me and flags & F_ALIVE and not flags & (F_GHOST | F_RED)
+                            for pid, (flags, _, _) in self.players.items())):
+                self.send(bytes([C_RED]))
+                continue
+            if self.ammo and foe and dist < 350 and self.nav.clear(position, foe):
+                self.send(bytes([C_SHOOT]))
+            if now >= self.route_due or evading != self.evading:
+                self.route = deque(self.plan(position, ghost, foe, evading))
+                self.route_due = now + 0.24 + 0.013 * (self.me % 5)
+                self.evading = evading
+            while self.route and math.dist(position, self.route[0]) < 0.5:
+                self.route.popleft()
+            if not self.route:
+                continue
+            way_x, way_y = self.route[0]
+            dx, dy = way_x - x, way_y - y
+            d = math.hypot(dx, dy)
             v = self.speeds[(2 if boost else 0) + (1 if ghost else 0)] * self.unit * DT
             if not boost and fl & F_SLOW:  # match the server-validated slow speed
                 v *= self.slow_factor
-            a = math.atan2(dy, dx) + random.uniform(-0.4, 0.4)
-            r = self.r * (self.boost_size if boost else 1)
-            nx, ny = push_out(x + math.cos(a) * v, y + math.sin(a) * v, r, self.walls, self.side)
+            fraction = min(v / d, 1.0)
+            nx, ny = push_out(x + dx * fraction, y + dy * fraction, nav.radius, self.walls, self.side)
+            if math.hypot(nx - x, ny - y) < 0.03:
+                self.route.clear()
+                continue
             self.players[self.me][1:] = [nx, ny]
             self.send(struct.pack("<BHH", C_POS, round(nx / self.side * 65535), round(ny / self.side * 65535)))
 

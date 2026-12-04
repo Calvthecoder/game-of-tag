@@ -210,7 +210,9 @@ class Game:
         self.side = arena_side(n)
         self.walls = scaled_walls(self.side)
         self.players = {pid: Player(pid, name) for pid, name in members}
-        for pid in rng.sample(list(self.players), ghost_count(n)):
+        ghosts = ghost_count(n)
+        self.total_humans = n - ghosts
+        for pid in rng.sample(list(self.players), ghosts):
             self.players[pid].ghost = True
         self._spawn_players()
         self.item_rate = max(1.0, 1 + (n - 8) / 8)   # spec 2.11
@@ -381,7 +383,7 @@ class Game:
         self.trap_cd_until[team] = self.t + TRAP_COOLDOWN
 
         # Broadcast the 7-byte spawn packet and the team cooldown state.
-        self.out.append((None, struct.pack("<BBBHH", S_TRAP, 1, int(team), self.q(p.x), self.q(p.y))))
+        self.out.append((None, self._trap_spawn(team, self.traps[team])))
         self.out.append((None, bytes([S_TRAP_READY, int(team), 0])))
 
     def _remove_trap(self, team):
@@ -522,7 +524,7 @@ class Game:
             iid = self._item_id
             self._item_id = (self._item_id + 1) & 0xFF
             self.items[iid] = (kind, x, y)
-            self.out.append((None, struct.pack("<BBBBHH", S_ITEM, 1, iid, kind, self.q(x), self.q(y))))
+            self.out.append((None, self._item_spawn(iid, self.items[iid])))
             return
 
     def _pickups(self):
@@ -585,28 +587,59 @@ class Game:
 
     # ---- messages ------------------------------------------------------------------------
 
-    def _player_entry(self, p):
-        p.sent = (self.flags(p), self.q(p.x), self.q(p.y))
-        return struct.pack("<BBHH", p.id, *p.sent)
+    def _trap_spawn(self, team, trap):
+        return struct.pack("<BBBHH", S_TRAP, 1, int(team), self.q(trap.x), self.q(trap.y))
 
-    def start_message(self):
+    def _item_spawn(self, iid, item):
+        kind, x, y = item
+        return struct.pack("<BBBBHH", S_ITEM, 1, iid, kind, self.q(x), self.q(y))
+
+    def start_message(self, remaining_seconds=None):
         b = self.bal
         floats = (self.side, UNIT_SPEED, PLAYER_R, BOOST_SIZE, ITEM_R, BULLET_R,
                   b["human_speed"], b["ghost_speed"], b["human_boost_speed"], b["ghost_boost_speed"],
                   TRAP_R, SLOW_FACTOR, TRAP_ARM_TIME, TRAP_LIFE, TRAP_COOLDOWN, SLOW_DURATION)  # trap config, f32
-        head = struct.pack(f"<BHB{len(floats)}f", S_START, GAME_SECONDS, len(floats), *floats)
-        return head + bytes([len(self.players)]) + b"".join(self._player_entry(p) for p in self.players.values())
+        seconds = GAME_SECONDS if remaining_seconds is None else remaining_seconds
+        head = struct.pack(f"<BHB{len(floats)}f", S_START, seconds, len(floats), *floats)
+        entries = bytearray()
+        for p in self.players.values():
+            state = (self.flags(p), self.q(p.x), self.q(p.y))
+            if remaining_seconds is None:
+                p.sent = state
+            entries.extend(struct.pack("<BBHH", p.id, *state))
+        return head + bytes([len(self.players)]) + entries
+
+    def remaining_ms(self):
+        return max(0, round((GAME_SECONDS - self.t) * 1000))
+
+    def resume_messages(self, pid):
+        """Full baseline for one connection, without marking room deltas as sent."""
+        yield self.start_message(remaining_seconds=(self.remaining_ms() + 999) // 1000)
+        for iid, item in self.items.items():
+            yield self._item_spawn(iid, item)
+        for team, trap in self.traps.items():
+            age_ms = max(0, round((self.t - (trap.die_at - TRAP_LIFE)) * 1000))
+            yield self._trap_spawn(team, trap) + struct.pack("<H", age_ms)
+        for team, ready_at in self.trap_cd_until.items():
+            yield bytes([S_TRAP_READY, int(team), int(self.t >= ready_at)])
+        yield bytes([S_AMMO, self.players[pid].ammo])
+        yield self._snapshot_payload([])
+
+    def _snapshot_payload(self, changed):
+        bullets = self.bullets[:255]
+        return (bytes([S_SNAP, len(changed)]) + b"".join(changed) + bytes([len(bullets)])
+                + b"".join(struct.pack("<BHH", b.id | (0x80 if b.ghost else 0), self.q(b.x), self.q(b.y))
+                           for b in bullets))
 
     def snapshot(self):
         """Delta snapshot: only players whose flags or position changed, plus live bullets."""
         changed = []
         for p in self.players.values():
-            if (self.flags(p), self.q(p.x), self.q(p.y)) != p.sent:
-                changed.append(self._player_entry(p))
+            state = (self.flags(p), self.q(p.x), self.q(p.y))
+            if state != p.sent:
+                p.sent = state
+                changed.append(struct.pack("<BBHH", p.id, *state))
         if not changed and not self.bullets and not self._had_bullets:
             return None
         self._had_bullets = bool(self.bullets)
-        bullets = self.bullets[:255]
-        return (struct.pack("<BB", S_SNAP, len(changed)) + b"".join(changed) + bytes([len(bullets)])
-                + b"".join(struct.pack("<BHH", b.id | (0x80 if b.ghost else 0), self.q(b.x), self.q(b.y))
-                           for b in bullets))
+        return self._snapshot_payload(changed)

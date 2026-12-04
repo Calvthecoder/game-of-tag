@@ -45,8 +45,85 @@
   padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
     env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
 }
+#game { --session-strip: 46px; }
 #game .hud { height: var(--hud-height); }
-#spectate { top: calc(var(--hud-height) + env(safe-area-inset-top, 0px) + 8px); }
+.session-strip,
+.session-actions,
+.network-panel header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-strip {
+  position: relative;
+  z-index: 1;
+  justify-content: space-between;
+  flex: 0 0 var(--session-strip);
+  padding: 3px 5%;
+  border-bottom: 1px solid #b7c5a3;
+  background: #f4f4df;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.session-btn {
+  min-height: 38px;
+  padding: 4px 10px;
+  border: 2px solid #698052;
+  background: #e7efd2;
+  color: #344936;
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.session-btn:hover { background: #d4e5b5; }
+.session-btn:disabled { opacity: .5; cursor: default; }
+.exit-btn { border-color: #996451; background: #f8e6d5; }
+.exit-btn:hover { background: #f3d6c0; }
+.result-exit { display: block; margin: 12px auto 0; }
+
+.network-panel {
+  position: fixed;
+  z-index: 10;
+  top: min(128px, 24vh);
+  right: max(12px, env(safe-area-inset-right, 0px));
+  width: min(328px, calc(100% - 24px));
+  max-height: calc(76dvh - 12px);
+  overflow: auto;
+  padding: 14px;
+  border: 2px solid #71875c;
+  background: #fff9ea;
+  color: #344936;
+  box-shadow: 4px 4px #82976b77;
+}
+
+.network-panel header { justify-content: space-between; }
+.network-panel h2 { margin: 0; font-size: 16px; }
+.network-panel dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px 12px;
+  font-size: 12px;
+}
+
+.network-panel dd { margin: 0; overflow-wrap: anywhere; }
+#recoveryReport {
+  margin: 0 0 10px;
+  padding-top: 8px;
+  border-top: 1px solid #daddcb;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.status-offline { background: #ebdccb; color: #664838; }
+
+@media (max-width: 600px) {
+  .topbar .brand { font-size: 13px; gap: 7px; }
+  .session-actions { gap: 6px; }
+  .session-strip { padding-inline: 4%; }
+}
+#spectate { top: calc(var(--hud-height) + var(--session-strip) + env(safe-area-inset-top, 0px) + 8px); }
 #result { overflow-y: auto; overscroll-behavior: contain; }
 .result-card { margin: auto; flex-shrink: 0; }
 #stick, #redBtn, #fireBtn { touch-action: none; }
@@ -102,7 +179,7 @@ body.touch #ping { bottom: calc(env(safe-area-inset-bottom, 0px) + 3px); }
   body.touch #stage { margin-inline: var(--control-rail); }
   body.touch #controls {
     position: absolute;
-    inset: calc(var(--hud-height) + env(safe-area-inset-top, 0px)) 0 env(safe-area-inset-bottom, 0px);
+    inset: calc(var(--hud-height) + var(--session-strip) + env(safe-area-inset-top, 0px)) 0 env(safe-area-inset-bottom, 0px);
     height: auto; border: 0; background: transparent;
     pointer-events: none;
   }

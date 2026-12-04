@@ -3,14 +3,18 @@
 // Talks the binary protocol in server/protocol.py, predicts its own movement locally
 // (the server validates it), smooths everyone else, and draws the arena on a canvas.
 
-const C_CREATE = 0x01, C_JOIN = 0x02, C_START = 0x03, C_PING = 0x04, C_ADD_BOT = 0x05, C_REMOVE_BOT = 0x06, C_POS = 0x10, C_RED = 0x11, C_SHOOT = 0x12, C_TRAP = 0x13; // place slow trap
+const C_CREATE = 0x01, C_JOIN = 0x02, C_START = 0x03, C_PING = 0x04,
+  C_ADD_BOT = 0x05, C_REMOVE_BOT = 0x06, C_ENABLE_RESUME = 0x07, C_RESUME = 0x08, C_LEAVE = 0x09,
+  C_POS = 0x10, C_RED = 0x11, C_SHOOT = 0x12, C_TRAP = 0x13;
 const S_ROOM = 0x81, S_ERROR = 0x82, S_START = 0x83, S_SNAP = 0x84, S_ITEM = 0x85,
-  S_SETPOS = 0x86, S_OVER = 0x87, S_PONG = 0x88, S_AMMO = 0x89, S_TRAP = 0x8A, S_TRAP_READY = 0x8B; // trap events and team readiness
+  S_SETPOS = 0x86, S_OVER = 0x87, S_PONG = 0x88, S_AMMO = 0x89, S_TRAP = 0x8A, S_TRAP_READY = 0x8B,
+  S_SESSION = 0x8C, S_RESUMED = 0x8D, S_LEFT = 0x8E, S_PRESENCE = 0x8F;
+const E_RESUME_EXPIRED = 6, E_RESUME_BUSY = 7;
 const F_GHOST = 1, F_ALIVE = 2, F_RED = 4, F_FROZEN = 8, F_BOOST = 16, F_SLOW = 32; // bit 5 = slow
 const ITEM_SPEED = 0;
 const ERRORS = {
   1: '找不到房間，請確認號碼', 2: '這場遊戲已經開始囉', 3: '房間已滿',
-  4: '至少需要 4 位玩家，可加入機器人', 5: '等房主按下開始吧',
+  4: '至少需要 4 位玩家，可加入機器人', 5: '等房主按下開始吧', 8: '正在等待離線玩家返回或席位到期',
 };
 // Keep in sync with WALLS_REL in server/game.py: [cx, cy, halfW, halfH, round] as arena fractions.
 const WALLS_REL = [
@@ -56,10 +60,11 @@ const $ = id => document.getElementById(id);
 const enc = new TextEncoder(), dec = new TextDecoder();
 const touch = matchMedia('(any-pointer: coarse)').matches || navigator.maxTouchPoints > 0
   || /[?&]touch\b/.test(location.search);
+const demo = new URLSearchParams(location.search).has('demo');
 document.body.classList.toggle('touch', touch);
 
 const st = {
-  me: -1, host: -1, code: 0, names: new Map(), screen: 'join',
+  me: -1, host: -1, code: 0, names: new Map(), offline: new Set(), screen: 'join',
   playing: false, side: 1000, P: null, walls: [],
   players: new Map(),   // id -> {flags, x, y (latest), dx, dy (drawn)}
   items: new Map(),     // id -> {kind, x, y}
@@ -73,20 +78,145 @@ const st = {
 
 // ---- networking ------------------------------------------------------------------------
 
-let ws;
+let ws, token = null, graceMs = 0;
+let reconnecting = false, leaving = false, retryTimer = 0, attemptTimer = 0, leaveTimer = 0;
+let retryUntil = 0, restoreStarted = null, demoPaused = false;
+const network = { status: '連線中', rtt: '—', restoreBytes: 0, recoveryReport: '' };
+
+function updateNetwork() {
+  const online = ws && ws.readyState === WebSocket.OPEN;
+  $('connectionHint').textContent = reconnecting ? network.status
+    : st.offline.size ? st.offline.size + ' 位玩家暫時離線' : '';
+  $('networkStatus').textContent = network.status;
+  $('networkRtt').textContent = network.rtt;
+  const report = $('recoveryReport');
+  report.textContent = network.recoveryReport;
+  report.hidden = !network.recoveryReport;
+  $('demoDisconnect').hidden = !demo;
+  $('demoDisconnect').disabled = !online || !st.playing || reconnecting || leaving || !token;
+  for (const button of document.querySelectorAll('[data-leave]')) button.disabled = !online || reconnecting || leaving;
+  $('createBtn').disabled = $('joinBtn').disabled = !online || reconnecting;
+  $('reconnectBtn').hidden = online || reconnecting || st.screen !== 'join';
+}
+
 function connect() {
-  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
-  ws.binaryType = 'arraybuffer';
-  ws.onmessage = e => onMessage(new DataView(e.data));
-  ws.onclose = () => {
-    const m = '連線中斷，請重新整理頁面以連線。';
-    $('joinMsg').textContent = m;
-    $('lobbyMsg').textContent = m;
-    if (st.screen === 'game') banner('連線中斷', '請重新整理頁面，再回來一起玩！', 1e9);
+  const socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws = socket;
+  socket.binaryType = 'arraybuffer';
+  if (reconnecting) {
+    attemptTimer = setTimeout(() => {
+      if (socket === ws && reconnecting) socket.close(1000);
+    }, 3000);
+  }
+  $('reconnectBtn').hidden = true;
+  $('createBtn').disabled = $('joinBtn').disabled = true;
+  socket.onopen = () => {
+    if (socket !== ws) return;
+    if (reconnecting) {
+      const request = new Uint8Array(5 + token.length);
+      request[0] = C_RESUME;
+      new DataView(request.buffer).setUint32(1, st.code, true);
+      request.set(token, 5);
+      network.restoreBytes = 0;
+      network.status = '新 WebSocket 已連線，正在同步';
+      send(request);
+    } else {
+      network.status = 'WebSocket 已連線';
+      $('joinMsg').textContent = '';
+      op(C_ENABLE_RESUME);
+    }
+    updateNetwork();
+  };
+  socket.onmessage = e => {
+    if (socket !== ws) return;
+    if (demo && reconnecting) network.restoreBytes += e.data.byteLength;
+    onMessage(new DataView(e.data));
+  };
+  socket.onclose = () => {
+    if (socket !== ws) return;
+    clearTimeout(attemptTimer);
+    pings.clear();
+    network.rtt = '—';
+    $('ping').textContent = '';
+    if (!leaving && token && (st.playing || reconnecting)) {
+      scheduleRecovery();
+    } else {
+      home(leaving ? '已返回首頁，可重新連線。' : '連線中斷，請重新連線。');
+    }
   };
 }
-function send(buf) { if (ws && ws.readyState === 1) ws.send(buf); }
-function op(code) { send(new Uint8Array([code])); }
+
+function scheduleRecovery() {
+  const now = performance.now();
+  if (!reconnecting) {
+    reconnecting = true;
+    retryUntil = now + graceMs + 10000;
+    restoreStarted = null;
+    network.recoveryReport = '';
+    keys.clear();
+    resetStick();
+    st.posDirty = false;
+    $('banner').classList.remove('show');
+  }
+  if (now >= retryUntil) {
+    home('重連等待時間結束，請重新連線。');
+    return;
+  }
+  const delay = demoPaused ? 5000 : 500;
+  demoPaused = false;
+  network.status = delay === 5000 ? '測試斷線 5 秒，稍後重連' : '連線中斷，正在嘗試回到原局';
+  updateNetwork();
+  retryTimer = setTimeout(() => {
+    if (demo && restoreStarted === null) restoreStarted = performance.now();
+    connect();
+  }, delay);
+}
+
+function home(message) {
+  clearTimeout(retryTimer);
+  clearTimeout(attemptTimer);
+  clearTimeout(leaveTimer);
+  token = null;
+  reconnecting = leaving = demoPaused = false;
+  st.playing = st.posDirty = false;
+  if (st.code) $('code').value = String(st.code);
+  st.code = 0;
+  st.me = st.host = -1;
+  st.P = null;
+  st.names.clear();
+  st.offline.clear();
+  st.players.clear();
+  st.traps.clear();
+  st.bullets.clear();
+  st.items.clear();
+  keys.clear();
+  resetStick();
+  $('result').hidden = true;
+  $('banner').classList.remove('show');
+  $('joinMsg').textContent = message;
+  network.status = ws && ws.readyState === WebSocket.OPEN ? 'WebSocket 已連線' : '未連線';
+  network.recoveryReport = '';
+  show('join');
+  updateNetwork();
+}
+
+function leaveRoom() {
+  if (leaving || reconnecting || !st.code || ws.readyState !== WebSocket.OPEN) return;
+  if (st.playing && !window.confirm('退出這一局並回到首頁？')) return;
+  leaving = true;
+  keys.clear();
+  resetStick();
+  op(C_LEAVE);
+  updateNetwork();
+  leaveTimer = setTimeout(() => ws.close(1000), 3000);
+}
+
+function send(buf) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  ws.send(buf);
+  return true;
+}
+function op(code) { return send(new Uint8Array([code])); }
 function nameBytes() {
   const raw = enc.encode($('nick').value.trim()).slice(0, 24);
   const out = new Uint8Array(raw.length + 1);
@@ -120,7 +250,17 @@ function onMessage(dv) {
       break;
     }
     case S_ERROR: {
-      const m = ERRORS[dv.getUint8(1)] || 'Error';
+      const code = dv.getUint8(1);
+      if (reconnecting && code === E_RESUME_BUSY) {
+        ws.close(1000);
+        break;
+      }
+      if (reconnecting && code === E_RESUME_EXPIRED) {
+        home('原局席位已到期或已關閉。可以加入新房間。');
+        op(C_ENABLE_RESUME);
+        break;
+      }
+      const m = ERRORS[code] || 'Error';
       $('joinMsg').textContent = m; $('lobbyMsg').textContent = m;
       $('lobbyMsg').classList.remove('info');
       break;
@@ -161,7 +301,8 @@ function onMessage(dv) {
     case S_TRAP: // spawn/remove a trap using its team ID
       if (dv.getUint8(1)) {
         const team = dv.getUint8(2);
-        st.traps.set(team, { ghost: !!team, x: unq(dv.getUint16(3, true)), y: unq(dv.getUint16(5, true)), born: performance.now() });
+        const age = dv.byteLength >= 9 ? dv.getUint16(7, true) : 0;
+        st.traps.set(team, { ghost: !!team, x: unq(dv.getUint16(3, true)), y: unq(dv.getUint16(5, true)), born: performance.now() - age });
       } else st.traps.delete(dv.getUint8(2));
       break;
     case S_TRAP_READY: // server-owned team cooldown state
@@ -176,10 +317,49 @@ function onMessage(dv) {
     case S_AMMO: st.ammo = dv.getUint8(1); updateAmmo(); break;
     case S_OVER: onOver(dv.getUint8(1)); break;
     case S_PONG: {
-      const sent = pings.get(dv.getUint16(1, true));
-      if (sent !== undefined) $('ping').textContent = `${(performance.now() - sent).toFixed(1)} ms`;
+      const seq = dv.getUint16(1, true), sent = pings.get(seq);
+      if (pings.delete(seq)) {
+        $('ping').textContent = network.rtt = (performance.now() - sent).toFixed(1) + ' ms';
+        updateNetwork();
+      }
       break;
     }
+    case S_SESSION:
+      graceMs = dv.getUint16(1, true);
+      token = new Uint8Array(dv.buffer.slice(3));
+      updateNetwork();
+      break;
+    case S_PRESENCE:
+      st.offline = new Set(new Uint8Array(dv.buffer, 1));
+      renderLobby();
+      updateNetwork();
+      break;
+    case S_RESUMED: {
+      const now = performance.now(), inGame = !!dv.getUint8(1);
+      clearTimeout(attemptTimer);
+      reconnecting = false;
+      network.status = 'WebSocket 已連線';
+      if (demo) {
+        const outcome = inGame ? '已回到同一局' : '已回到原房間大廳';
+        const duration = (now - restoreStarted).toFixed(1);
+        network.recoveryReport = `${outcome} · 恢復 ${duration} ms · 補同步 ${network.restoreBytes} B`;
+      }
+      st.playing = inGame;
+      if (inGame) {
+        st.endAt = now + dv.getUint32(6, true);
+        st.totalHumans = dv.getUint8(10);
+        banner('已回到同一局', '倒數和場上狀態已同步', 1400);
+      } else {
+        $('result').hidden = true;
+        show('lobby');
+        renderLobby();
+      }
+      updateNetwork();
+      break;
+    }
+    case S_LEFT:
+      home('已退出房間。可以建立或加入新房間。');
+      break;
   }
 }
 
@@ -207,14 +387,19 @@ function onStart(dv) {
   view.panPtr = null;
   cv.style.cursor = '';
   st.endAt = performance.now() + secs * 1000;
-  st.playing = true;
+  st.playing = !reconnecting;
+  st.posDirty = false;
   $('result').hidden = true;
   show('game');
   const ghost = st.players.get(st.me).flags & F_GHOST;
   $('redBtn').hidden = !!ghost;
   layout();
-  banner(ghost ? '巫婆出動！' : '快跑，小朋友！',
-    ghost ? '追上並抓住所有小朋友！' : (touch ? '躲開巫婆！按「停」就能亮紅燈' : '躲開巫婆！按 Q 亮紅燈，按 E 發射冰凍子彈'), 3200);
+  if (!reconnecting) {
+    network.recoveryReport = '';
+    banner(ghost ? '巫婆出動！' : '快跑，小朋友！',
+      ghost ? '追上並抓住所有小朋友！' : (touch ? '躲開巫婆！按「停」就能亮紅燈' : '躲開巫婆！按 Q 亮紅燈，按 E 發射冰凍子彈'), 3200);
+  }
+  updateNetwork();
 }
 
 function onOver(winner) {
@@ -229,17 +414,17 @@ function onOver(winner) {
   $('resultSub').textContent = mine === winner ? '漂亮！這一局屬於你們 ✦' : '差一點點！再來一局吧。';
   $('result').hidden = false;
   $('banner').classList.remove('show');
+  updateNetwork();
 }
 
 const pings = new Map();
 let pingSeq = 0;
 setInterval(() => {
   pingSeq = (pingSeq + 1) & 0xffff;
-  pings.set(pingSeq, performance.now());
-  if (pings.size > 10) pings.delete(pings.keys().next().value);
   const dv = new DataView(new ArrayBuffer(3));
   dv.setUint8(0, C_PING); dv.setUint16(1, pingSeq, true);
-  send(dv.buffer);
+  if (send(dv.buffer)) pings.set(pingSeq, performance.now());
+  if (pings.size > 10) pings.delete(pings.keys().next().value);
 }, 2000);
 
 // ---- screens -----------------------------------------------------------------------------
@@ -258,7 +443,7 @@ function renderLobby() {
     li.textContent = /^Bot_\d+$/.test(name) ? `機器人 ${name.split('_')[1]}` : name;
     if (id === st.me) li.className = 'me';
     else if (/^Bot_\d+$/.test(name)) li.className = 'bot';
-    const tags = [id === st.host && '房主', id === st.me && '你'].filter(Boolean);
+    const tags = [id === st.host && '房主', id === st.me && '你', st.offline.has(id) && '離線'].filter(Boolean);
     if (tags.length) {
       const t = document.createElement('span');
       t.className = 'tag'; t.textContent = `(${tags.join(', ')})`;
@@ -271,10 +456,11 @@ function renderLobby() {
   $('botControls').hidden = !isHost;
   $('addBotBtn').disabled = n >= 32;
   $('removeBotBtn').disabled = ![...st.names.values()].some(v => /^Bot_\d+$/.test(v));
-  $('startBtn').disabled = n < 4;
+  $('startBtn').disabled = n < 4 || st.offline.size > 0;
   $('lobbyMsg').classList.add('info');
-  $('lobbyMsg').textContent = n < 4 ? `已集合 ${n} / 4 人，${isHost ? '加入機器人就能先玩囉！' : '等其他夥伴加入吧！'}`
-    : isHost ? `${n} 位夥伴準備好了，隨時可以出發！` : '夥伴到齊，等待房主開始…';
+  $('lobbyMsg').textContent = st.offline.size ? '正在等待離線玩家返回或席位到期。'
+    : n < 4 ? `已集合 ${n} / 4 人，${isHost ? '加入機器人就能先玩囉！' : '等其他夥伴加入吧！'}`
+      : isHost ? `${n} 位夥伴準備好了，隨時可以出發！` : '夥伴到齊，等待房主開始…';
 }
 
 let bannerTimer = 0;
@@ -298,12 +484,13 @@ const keys = new Set();
 const stick = { x: 0, y: 0, id: null };
 
 addEventListener('keydown', e => {
-  if (st.screen !== 'game' || e.target.tagName === 'INPUT') return;
+  if (e.key === 'Escape') $('networkPanel').hidden = true;
+  if (st.screen !== 'game' || !canAct() || e.target.tagName === 'INPUT') return;
   keys.add(e.code);
   if (e.code === 'KeyQ' && !e.repeat) op(C_RED);
   if (e.code === 'KeyE' && !e.repeat) op(C_SHOOT);
   if (e.code === 'KeyR' && !e.repeat) requestTrap(); // keyboard trap skill
-  if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+  if (e.code.startsWith('Arrow')) e.preventDefault();
 });
 addEventListener('keyup', e => keys.delete(e.code));
 addEventListener('blur', () => keys.clear());
@@ -345,13 +532,15 @@ addEventListener('blur', resetStick);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { keys.clear(); resetStick(); }
 });
-$('redBtn').addEventListener('pointerdown', e => { e.preventDefault(); op(C_RED); });
-$('fireBtn').addEventListener('pointerdown', e => { e.preventDefault(); op(C_SHOOT); });
+$('redBtn').addEventListener('pointerdown', e => { e.preventDefault(); if (canAct()) op(C_RED); });
+$('fireBtn').addEventListener('pointerdown', e => { e.preventDefault(); if (canAct()) op(C_SHOOT); });
 $('trapBtn').addEventListener('pointerdown', e => { e.preventDefault(); requestTrap(); }); // touch trap skill
+
+function canAct() { return st.playing && !reconnecting && !leaving; }
 
 // Local availability preview; the server still validates each request.
 function trapStatus(me) {
-  if (!st.playing || !st.P || !st.P.trapR || !me || !(me.flags & F_ALIVE)) return '不可使用';
+  if (!canAct() || !st.P || !st.P.trapR || !me || !(me.flags & F_ALIVE)) return '不可使用';
   if (me.flags & (F_RED | F_FROZEN)) return '不可使用';
   if (!st.trapReady[Number(!!(me.flags & F_GHOST))]) return '冷卻中';
 
@@ -406,6 +595,20 @@ $('startBtn').addEventListener('click', () => op(C_START));
 $('addBotBtn').addEventListener('click', () => op(C_ADD_BOT));
 $('removeBotBtn').addEventListener('click', () => op(C_REMOVE_BOT));
 $('againBtn').addEventListener('click', () => { $('result').hidden = true; renderLobby(); show('lobby'); });
+$('reconnectBtn').addEventListener('click', connect);
+for (const button of document.querySelectorAll('[data-leave]')) button.addEventListener('click', leaveRoom);
+for (const button of document.querySelectorAll('[data-network]')) {
+  button.addEventListener('click', () => {
+    $('networkPanel').hidden = !$('networkPanel').hidden;
+    updateNetwork();
+  });
+}
+$('closeNetwork').addEventListener('click', () => { $('networkPanel').hidden = true; });
+$('demoDisconnect').addEventListener('click', () => {
+  if (!demo || !canAct() || !token || ws.readyState !== WebSocket.OPEN) return;
+  demoPaused = true;
+  ws.close(4000, 'classroom disconnect demo');
+});
 
 // ---- simulation (own player only; must match server/game.py) ---------------------------------
 
@@ -1083,7 +1286,7 @@ let lastRosterKey = '';
 function updatePlayerPanels() {
   if (touch) return;
   const entries = [...st.players].map(([id,p]) => [id,st.names.get(id) || '玩家',p.flags]);
-  const key = JSON.stringify([st.me,entries]);
+  const key = JSON.stringify([st.me, entries, [...st.offline]]);
   if (key === lastRosterKey) return;
   lastRosterKey = key;
   for (const ghost of [true,false]) {
@@ -1108,7 +1311,9 @@ function updatePlayerPanels() {
       }
       const badges = document.createElement('div');
       badges.className = 'status-badges';
-      for (const { kind,label } of playerStatus(flags)) {
+      const status = playerStatus(flags);
+      if (st.offline.has(id)) status.push({kind: 'offline', label: '離線'});
+      for (const { kind,label } of status) {
         const badge = document.createElement('span');
         badge.className = 'status-badge status-' + kind;
         badge.textContent = label; badges.append(badge);
@@ -1148,7 +1353,7 @@ function frame(now) {
   const dt = Math.min(0.05, (now - lastFrame) / 1000);
   lastFrame = now;
   if (st.screen !== 'game' || !st.P) return;
-  if (st.playing) updateSelf(dt, now);
+  if (canAct()) updateSelf(dt, now);
   smooth(dt);
   draw(now);
   updateHud(now);
