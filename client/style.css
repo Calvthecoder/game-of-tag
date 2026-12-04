@@ -45,8 +45,85 @@
   padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
     env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
 }
+#game { --session-strip: 46px; }
 #game .hud { height: var(--hud-height); }
-#spectate { top: calc(var(--hud-height) + env(safe-area-inset-top, 0px) + 8px); }
+.session-strip,
+.session-actions,
+.network-panel header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-strip {
+  position: relative;
+  z-index: 1;
+  justify-content: space-between;
+  flex: 0 0 var(--session-strip);
+  padding: 3px 5%;
+  border-bottom: 1px solid #b7c5a3;
+  background: #f4f4df;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.session-btn {
+  min-height: 38px;
+  padding: 4px 10px;
+  border: 2px solid #698052;
+  background: #e7efd2;
+  color: #344936;
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.session-btn:hover { background: #d4e5b5; }
+.session-btn:disabled { opacity: .5; cursor: default; }
+.exit-btn { border-color: #996451; background: #f8e6d5; }
+.exit-btn:hover { background: #f3d6c0; }
+.result-exit { display: block; margin: 12px auto 0; }
+
+.network-panel {
+  position: fixed;
+  z-index: 10;
+  top: min(128px, 24vh);
+  right: max(12px, env(safe-area-inset-right, 0px));
+  width: min(328px, calc(100% - 24px));
+  max-height: calc(76dvh - 12px);
+  overflow: auto;
+  padding: 14px;
+  border: 2px solid #71875c;
+  background: #fff9ea;
+  color: #344936;
+  box-shadow: 4px 4px #82976b77;
+}
+
+.network-panel header { justify-content: space-between; }
+.network-panel h2 { margin: 0; font-size: 16px; }
+.network-panel dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px 12px;
+  font-size: 12px;
+}
+
+.network-panel dd { margin: 0; overflow-wrap: anywhere; }
+#recoveryReport {
+  margin: 0 0 10px;
+  padding-top: 8px;
+  border-top: 1px solid #daddcb;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.status-offline { background: #ebdccb; color: #664838; }
+
+@media (max-width: 600px) {
+  .topbar .brand { font-size: 13px; gap: 7px; }
+  .session-actions { gap: 6px; }
+  .session-strip { padding-inline: 4%; }
+}
+#spectate { top: calc(var(--hud-height) + var(--session-strip) + env(safe-area-inset-top, 0px) + 8px); }
 #result { overflow-y: auto; overscroll-behavior: contain; }
 .result-card { margin: auto; flex-shrink: 0; }
 #stick, #redBtn, #fireBtn { touch-action: none; }
@@ -102,7 +179,7 @@ body.touch #ping { bottom: calc(env(safe-area-inset-bottom, 0px) + 3px); }
   body.touch #stage { margin-inline: var(--control-rail); }
   body.touch #controls {
     position: absolute;
-    inset: calc(var(--hud-height) + env(safe-area-inset-top, 0px)) 0 env(safe-area-inset-bottom, 0px);
+    inset: calc(var(--hud-height) + var(--session-strip) + env(safe-area-inset-top, 0px)) 0 env(safe-area-inset-bottom, 0px);
     height: auto; border: 0; background: transparent;
     pointer-events: none;
   }
@@ -355,4 +432,42 @@ body:not(.touch) .minimap-panel {
 
 @media (orientation: landscape) and (max-height: 500px) {
   body.touch .actions { flex-direction: row; gap: 8px; }
+}
+
+/* ---- lobby game settings (host edits, everyone sees) ---- */
+.settings-panel { margin-top: 18px; border-top: 2px dashed #c3cbb3; padding-top: 4px; }
+.settings-panel .roster-heading { margin-top: 14px; }
+.settings-list { display: grid; gap: 12px; }
+.setting-row { background: #f2f0e5; border: 2px solid #c3cbb3; padding: 10px 12px; min-width: 0; }
+.setting-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.setting-name { font-size: 13px; font-weight: 800; }
+.setting-head small { font: 9px var(--heading); letter-spacing: 1px; color: var(--muted); }
+.segmented { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.seg-btn { min-height: 40px; padding: 6px 4px; font-size: 13px; font-weight: 800; background: var(--panel); border: 2px solid #a4ad92; border-radius: 0; color: var(--muted); box-shadow: 2px 3px 0 #c6cdb3; transition: transform .12s, box-shadow .12s, background .12s; }
+.seg-btn:hover { background: #f6e5ac; }
+.seg-btn:active { transform: translate(2px, 2px); box-shadow: 0 1px 0 #c6cdb3; }
+.seg-btn.on { background: var(--green); border-color: var(--ink); color: var(--ink); box-shadow: 2px 3px 0 var(--ink); }
+.seg-btn[data-value="2"].on { background: #d8c4ee; border-color: #4e365f; box-shadow: 2px 3px 0 #4e365f; }  /* witch purple for the top option */
+.setting-note { font-size: 11px; color: var(--muted); margin: 8px 0 0; min-height: 16px; line-height: 1.4; }
+/* Guests see the same controls, locked: keep the chosen option fully visible instead of greying it out. */
+.settings-panel.readonly .seg-btn { cursor: default; pointer-events: none; }
+.settings-panel.readonly .seg-btn:not(.on) { opacity: .5; box-shadow: none; }
+.settings-panel.readonly .setting-row { background: #f7f6ee; border-style: dashed; }
+@media (min-width: 720px) {
+  .settings-list { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+body:not(.touch) .lobby-card { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+body:not(.touch) #playerList { min-height: 88px; }
+body:not(.touch) .settings-panel { margin-top: 10px; }
+@media (max-height: 700px) {
+  body:not(.touch) .setting-note { display: none; }
+  body:not(.touch) .seg-btn { min-height: 34px; }
+}
+@media (max-height: 520px) {
+  body:not(.touch) .setting-head small { display: none; }
+  body:not(.touch) .setting-row { padding: 6px 8px; }
+}
+@media (max-width: 420px) {
+  .setting-row { padding: 9px 10px; }
+  .seg-btn { font-size: 12px; min-height: 44px; }
 }
