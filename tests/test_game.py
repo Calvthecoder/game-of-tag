@@ -18,11 +18,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import game  # noqa: E402
 import server  # noqa: E402
-from game import (ITEM_AMMO, ITEM_SPEED, PLAYER_R, WALLS_REL, arena_side, balance, ghost_count,  # noqa: E402
-                  hits_wall, push_out, scaled_walls, Game)
-from protocol import (C_ADD_BOT, C_REMOVE_BOT, C_CREATE, C_JOIN, C_POS, C_RED, C_SHOOT, C_START, C_TRAP, E_IN_GAME, E_NEED_PLAYERS,  # noqa: E402
-                      E_NO_ROOM, E_NOT_HOST, F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, F_SLOW, S_AMMO, S_ERROR,
-                      S_ITEM, S_OVER, S_ROOM, S_SETPOS, S_SNAP, S_START, S_TRAP, S_TRAP_READY, open_ws, pack_name, ws_frame, ws_read)
+from game import (BUBBLE_LIFE, BUBBLE_MAX_ACTIVE, ITEM_AMMO, ITEM_BUBBLE, ITEM_SPEED, PLAYER_R, WALLS_REL,  # noqa: E402
+                  arena_side, balance, ghost_count, hits_wall, push_out, scaled_walls, Game)
+from protocol import (BULLET_BUBBLE, BULLET_FREEZE, C_ADD_BOT, C_REMOVE_BOT, C_CREATE, C_JOIN, C_POS, C_RED,  # noqa: E402
+                      C_SET_MODE, C_SHOOT, C_START, C_TRAP, E_IN_GAME, E_NEED_PLAYERS, E_NO_ROOM, E_NOT_HOST,
+                      F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, F_SLOW,
+                      MODE_EASY, MODE_HARD, MODE_NORMAL,
+                      S_AMMO, S_BUBBLE, S_ERROR, S_ITEM, S_OVER, S_ROOM, S_SETPOS, S_SNAP, S_START, S_TRAP,
+                      S_TRAP_READY, open_ws, pack_name, ws_frame, ws_read)
+
+
+class _BubbleObj:
+    def __init__(self, x, y, r):
+        self.x, self.y, self.r = x, y, r
 
 class Client:
     """Headless player. Tracks what a browser would know."""
@@ -31,13 +39,17 @@ class Client:
         self.name = name
         self.me = self.code = self.host = None
         self.members = 0
+        self.mode = MODE_EASY
         self.playing_flag = 0
         self.flags = {}
         self.seen = {}           # pid -> OR of every flag value ever seen (catches short freezes)
         self.errors = []
         self.setpos = 0
         self.ammo = 0
+        self.ammo_counts = {}
         self.items = {}
+        self.bubbles = {}
+        self.bubble_r = 0.0
         self.winner = None
         self.starts = 0
         self.pos = None
@@ -62,7 +74,7 @@ class Client:
     def _handle(self, d):
         op = d[0]
         if op == S_ROOM:
-            self.code, self.me, self.host, self.playing_flag, self.members = struct.unpack_from("<IBBBB", d, 1)
+            self.code, self.me, self.host, self.playing_flag, self.mode, self.members = struct.unpack_from("<IBBBBB", d, 1)
         elif op == S_ERROR:
             self.errors.append(d[1])
         elif op == S_START:
@@ -71,10 +83,12 @@ class Client:
             self.side, self.unit, self.r, self.boost_size = f[:4]
             self.speeds = f[6:10]
             self.slow_factor = f[11] if k > 11 else 1.0  # S_START slow multiplier
+            self.bubble_r = f[18] if k > 18 else 0.0
             self.traps, self.trap_ready = {}, [True, True]  # per-round trap state
             self.walls = scaled_walls(self.side)
             off = 4 + 4 * k
-            self.flags, self.seen, self.items, self.ammo, self.winner = {}, {}, {}, 0, None
+            self.flags, self.seen, self.items, self.bubbles, self.ammo, self.winner = {}, {}, {}, {}, 0, None
+            self.ammo_counts = {}
             for i in range(d[off]):
                 pid, fl, x, y = struct.unpack_from("<BBHH", d, off + 1 + i * 6)
                 self._set_flags(pid, fl)
@@ -91,6 +105,16 @@ class Client:
             self.setpos += 1
         elif op == S_AMMO:
             self.ammo = d[1]
+            if len(d) >= 7:
+                self.ammo_counts = {BULLET_FREEZE: d[3], BULLET_BUBBLE: d[4]}
+            else:
+                self.ammo_counts = {BULLET_FREEZE: d[1], BULLET_BUBBLE: 0}
+        elif op == S_BUBBLE:
+            if d[1]:
+                bid, x, y = struct.unpack_from("<BHH", d, 2)
+                self.bubbles[bid] = _BubbleObj(x / 65535 * self.side, y / 65535 * self.side, self.bubble_r)
+            else:
+                self.bubbles.pop(d[2], None)
         elif op == S_ITEM:
             if d[1]:
                 self.items[d[2]] = d[3]
@@ -146,8 +170,9 @@ class Client:
             dist = min(d, self.speed() * dt)
             r = self.r * (self.boost_size if fl & F_BOOST else 1)
             steps = math.ceil(dist / self.r) or 1
+            active_bubbles = () if fl & F_BOOST else tuple(self.bubbles.values())
             for _ in range(steps):
-                x, y = push_out(x + dx / d * dist / steps, y + dy / d * dist / steps, r, self.walls, self.side)
+                x, y = push_out(x + dx / d * dist / steps, y + dy / d * dist / steps, r, self.walls, self.side, active_bubbles)
             self.pos = [x, y]
             self.send(struct.pack("<BHH", C_POS, round(x / self.side * 65535), round(y / self.side * 65535)))
         return False
@@ -201,12 +226,15 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: all(c.members == n for c in cs), what="everyone in lobby")
         return cs, server.rooms[host.code]
 
-    async def started(self, n=4):
+    async def started(self, n=4, mode=MODE_EASY):
         cs, room = await self.lobby(n)
+        if mode != MODE_EASY:
+            cs[0].send(bytes([C_SET_MODE, mode]))
+            await until(lambda: all(c.mode == mode for c in cs), what="mode sync")
         cs[0].send(bytes([C_START]))
         await until(lambda: all(c.starts == 1 for c in cs), what="game start")
         g = room.game
-        g.next_speed = g.next_ammo = 1e9     # no random items unless a test drops one
+        g.next_speed = g.next_ammo = g.next_bubble = 1e9     # no random items unless a test drops one
         ghosts = [c for c in cs if c.ghost]
         humans = [c for c in cs if not c.ghost]
         return cs, room, g, ghosts, humans
@@ -491,6 +519,45 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         ghosts[0].send(bytes([C_SHOOT]))
         await until(lambda: len(g.bullets) == 4, timeout=1, what="4-way split")
 
+    async def test_mode_switching_and_permissions(self):
+        cs, room = await self.lobby(4)
+        self.assertEqual(cs[0].mode, MODE_EASY)
+        cs[1].send(bytes([C_SET_MODE, MODE_NORMAL]))
+        await until(lambda: cs[1].errors == [E_NOT_HOST], what="non-host mode error")
+        cs[0].send(bytes([C_SET_MODE, MODE_NORMAL]))
+        await until(lambda: all(c.mode == MODE_NORMAL for c in cs), what="normal mode broadcast")
+        cs[0].send(bytes([C_START]))
+        await until(lambda: all(c.starts == 1 for c in cs), what="normal start")
+        self.assertEqual(room.game.mode, MODE_NORMAL)
+        self.assertEqual(room.game.ammo_cap, 8)
+        self.assertEqual(room.game.max_items, 12)
+
+    async def test_ammo_caps_and_independent_shooting(self):
+        cs, room, g, ghosts, humans = await self.started(mode=MODE_NORMAL)
+        h = humans[0]
+        self.place(g, h, 0.5, 0.5)
+        for i in range(9):
+            g.items[10 + i] = (ITEM_AMMO if i < 6 else ITEM_BUBBLE, g.players[h.me].x, g.players[h.me].y)
+        await until(lambda: h.ammo == 8, what="normal ammo cap 8")
+        self.assertEqual(len(g.items), 1)   # 9th item stays on map when full
+        self.assertEqual(h.ammo_counts[BULLET_FREEZE], 6)
+        self.assertEqual(h.ammo_counts[BULLET_BUBBLE], 2)
+        # Move away from the leftover 9th item before firing, otherwise it is immediately picked up.
+        self.place(g, h, 0.2, 0.2)
+        # Fire bubble bullet directly without needing to fire freeze bullets first
+        h.send(bytes([C_SHOOT, BULLET_BUBBLE]))
+        await until(lambda: h.ammo == 7 and h.ammo_counts[BULLET_BUBBLE] == 1, what="bubble bullet fired")
+
+    async def test_bubble_network_sync_and_blocking(self):
+        cs, room, g, ghosts, humans = await self.started(mode=MODE_NORMAL)
+        h, ghost = humans[0], ghosts[0]
+        self.place(g, h, 0.4, 0.5)
+        self.place(g, ghost, 0.6, 0.5)
+        g.players[h.me].face = (1.0, 0.0)
+        g.players[h.me].ammo_counts[BULLET_BUBBLE] = 1
+        h.send(bytes([C_SHOOT, BULLET_BUBBLE]))
+        await until(lambda: all(len(c.bubbles) == 1 for c in cs), what="bubble spawned everywhere")
+
 
 class RulesTest(unittest.TestCase):
     def trap_game(self):
@@ -617,6 +684,82 @@ class RulesTest(unittest.TestCase):
             g.out.clear()
         self.assertGreaterEqual(kinds.count(ITEM_SPEED), 2)
         self.assertGreaterEqual(kinds.count(ITEM_AMMO), 4)
+
+    def test_mode_ammo_caps_and_max_items(self):
+        for mode, cap, max_it in [(MODE_EASY, None, 8), (MODE_NORMAL, 8, 12), (MODE_HARD, 5, 16)]:
+            g = Game([(i, "p") for i in range(4)], random.Random(1), mode=mode)
+            self.assertEqual(g.ammo_cap, cap)
+            self.assertEqual(g.max_items, max_it)
+            h = next(p for p in g.players.values() if not p.ghost)
+            for k in range(10):
+                g.items[k] = (ITEM_AMMO, h.x, h.y)
+            g._pickups()
+            self.assertEqual(h.ammo, 10 if cap is None else cap)
+            h.x, h.y = 500, 500
+            g.place_trap(h.id)
+            self.assertEqual(bool(g.traps), mode == MODE_EASY)
+
+    def test_bubble_barrier_rules(self):
+        g = Game([(i, "p") for i in range(4)], random.Random(1), mode=MODE_NORMAL)
+        self.assertAlmostEqual(g.bubble_r, g.side / 64.0)
+        g9 = Game([(i, "p") for i in range(9)], random.Random(1), mode=MODE_NORMAL)
+        self.assertAlmostEqual(g9.bubble_r, g9.side / 64.0)
+        self.assertGreater(g9.bubble_r, g.bubble_r)
+
+        humans = [p for p in g.players.values() if not p.ghost]
+        ghost = next(p for p in g.players.values() if p.ghost)
+        h, ally = humans[0], humans[1]
+        h.x, h.y = 400, 500
+        ally.x, ally.y = 460, 500
+        ghost.x, ghost.y = 550, 500
+
+        # Teammate does not trigger bubble
+        h.face = (1.0, 0.0)
+        h.ammo_counts[BULLET_BUBBLE] = 10
+        g.shoot(h.id, BULLET_BUBBLE)
+        for _ in range(30):
+            g.tick()
+        # Passes ally and hits ghost -> spawns 1 bubble on incoming (left) side of ghost
+        self.assertEqual(len(g.bubbles), 1)
+        bb = next(iter(g.bubbles.values()))
+        self.assertLess(bb.x, ghost.x)
+
+        # Bubble blocks freeze bullets
+        h.ammo_counts[BULLET_FREEZE] = 1
+        g.shoot(h.id, BULLET_FREEZE)
+        for _ in range(60):
+            g.tick()
+        self.assertFalse(g.frozen(ghost))
+
+        # Red-light or frozen enemy is ignored by bubble bullet
+        ghost.red = True
+        g.shoot(h.id, BULLET_BUBBLE)
+        for _ in range(40):
+            g.tick()
+        self.assertEqual(len(g.bubbles), 1)
+        ghost.red = False
+
+        # Boosted player breaks bubble on contact (move ghost away so h is not caught)
+        ghost.x, ghost.y = 800, 500
+        h.boost_until = g.t + 5.0
+        h.x, h.y = bb.x, bb.y
+        g.tick()
+        self.assertEqual(len(g.bubbles), 0)
+        h.boost_until = 0.0
+
+        # Max 4 active bubbles (5th removes oldest) and expiration after BUBBLE_LIFE
+        # Shoot from different y positions so earlier bubbles do not block later shots.
+        for y_pos in (380, 440, 500, 560, 620):
+            h.x, h.y = 430, y_pos
+            ghost.x, ghost.y = 520, y_pos
+            g.shoot(h.id, BULLET_BUBBLE)
+            for _ in range(25):
+                g.tick()
+            self.assertLessEqual(len(g.bubbles), BUBBLE_MAX_ACTIVE)
+        self.assertEqual(len(g.bubbles), BUBBLE_MAX_ACTIVE)
+        g.t += BUBBLE_LIFE + 0.1
+        g.tick()
+        self.assertEqual(len(g.bubbles), 0)
 
     def test_walls_match_client(self):
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "client", "game.js")) as f:

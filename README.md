@@ -12,7 +12,8 @@ The server prints a `same Wi-Fi` address (e.g. `http://192.168.1.23:8000`). Phon
 
 1. One player taps **or create a new room** and gets a 6-digit room number.
 2. Others type the number and tap **JOIN ROOM**.
-3. With 4+ players the host taps **START GAME**.
+3. The host can switch between **Easy** (original rules), **Normal** (8 shared ammo + Bubble Barrier), and **Hard** (5 shared ammo, preview).
+4. With 4+ players the host taps **START GAME**.
 
 ## Controls
 
@@ -21,7 +22,8 @@ The server prints a `same Wi-Fi` address (e.g. `http://192.168.1.23:8000`). Phon
 | Move | WASD / arrow keys | joystick |
 | Red light (humans) | Q | red button |
 | Freeze bullet | E | snowflake button |
-| Slow trap (both teams) | R | trap button |
+| Slow trap (Easy Mode only) | R | trap button |
+| Bubble bullet (Normal / Hard) | R | bubble button |
 
 ## Bots
 

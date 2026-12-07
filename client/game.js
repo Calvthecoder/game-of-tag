@@ -3,11 +3,18 @@
 // Talks the binary protocol in server/protocol.py, predicts its own movement locally
 // (the server validates it), smooths everyone else, and draws the arena on a canvas.
 
-const C_CREATE = 0x01, C_JOIN = 0x02, C_START = 0x03, C_PING = 0x04, C_ADD_BOT = 0x05, C_REMOVE_BOT = 0x06, C_POS = 0x10, C_RED = 0x11, C_SHOOT = 0x12, C_TRAP = 0x13; // place slow trap
+const C_CREATE = 0x01, C_JOIN = 0x02, C_START = 0x03, C_PING = 0x04, C_ADD_BOT = 0x05, C_REMOVE_BOT = 0x06, C_SET_MODE = 0x07, C_POS = 0x10, C_RED = 0x11, C_SHOOT = 0x12, C_TRAP = 0x13;
 const S_ROOM = 0x81, S_ERROR = 0x82, S_START = 0x83, S_SNAP = 0x84, S_ITEM = 0x85,
-  S_SETPOS = 0x86, S_OVER = 0x87, S_PONG = 0x88, S_AMMO = 0x89, S_TRAP = 0x8A, S_TRAP_READY = 0x8B; // trap events and team readiness
+  S_SETPOS = 0x86, S_OVER = 0x87, S_PONG = 0x88, S_AMMO = 0x89, S_TRAP = 0x8A, S_TRAP_READY = 0x8B, S_BUBBLE = 0x8C;
 const F_GHOST = 1, F_ALIVE = 2, F_RED = 4, F_FROZEN = 8, F_BOOST = 16, F_SLOW = 32; // bit 5 = slow
-const ITEM_SPEED = 0;
+const MODE_EASY = 0, MODE_NORMAL = 1, MODE_HARD = 2;
+const BULLET_FREEZE = 0, BULLET_BUBBLE = 1, BULLET_INK = 2, BULLET_TORNADO = 3, BULLET_BLACKHOLE = 4;
+const ITEM_SPEED = 0, ITEM_AMMO = 1, ITEM_BUBBLE = 2;
+const MODE_DESCS = {
+  0: '原版經典玩法（無彈藥上限）',
+  1: '共用 8 格彈藥槽 · 冰凍子彈 ＋ 泡泡子彈',
+  2: '共用 5 格彈藥槽 · 含漆黑彈與陣營限定技（開發預覽）',
+};
 const ERRORS = {
   1: '找不到房間，請確認號碼', 2: '這場遊戲已經開始囉', 3: '房間已滿',
   4: '至少需要 4 位玩家，可加入機器人', 5: '等房主按下開始吧',
@@ -59,14 +66,16 @@ const touch = matchMedia('(any-pointer: coarse)').matches || navigator.maxTouchP
 document.body.classList.toggle('touch', touch);
 
 const st = {
-  me: -1, host: -1, code: 0, names: new Map(), screen: 'join',
+  me: -1, host: -1, code: 0, mode: MODE_EASY, names: new Map(), screen: 'join',
   playing: false, side: 1000, P: null, walls: [],
   players: new Map(),   // id -> {flags, x, y (latest), dx, dy (drawn)}
   items: new Map(),     // id -> {kind, x, y}
-  bullets: new Map(),   // id -> {x, y, dx, dy}
+  bullets: new Map(),   // id -> {kind, x, y, dx, dy}
+  bubbles: new Map(),   // id -> {x, y, born}
   traps: new Map(),     // team/id -> {ghost, x, y, born}
   trapReady: [true, true], // team 0 = humans, 1 = ghosts
-  ammo: 0, endAt: 0, totalHumans: 0, winner: -1,
+  ammo: 0, ammoCap: 0, ammoCounts: { freeze: 0, bubble: 0, ink: 0, special: 0 },
+  endAt: 0, totalHumans: 0, winner: -1,
   posDirty: false, lastSend: 0,
   corrections: 0,       // server position corrections received (should stay ~0 when moving normally)
 };
@@ -87,6 +96,7 @@ function connect() {
 }
 function send(buf) { if (ws && ws.readyState === 1) ws.send(buf); }
 function op(code) { send(new Uint8Array([code])); }
+function sendShoot(kind) { send(new Uint8Array([C_SHOOT, kind])); }
 function nameBytes() {
   const raw = enc.encode($('nick').value.trim()).slice(0, 24);
   const out = new Uint8Array(raw.length + 1);
@@ -106,9 +116,10 @@ function onMessage(dv) {
   switch (dv.getUint8(0)) {
     case S_ROOM: {
       st.code = dv.getUint32(1, true); st.me = dv.getUint8(5); st.host = dv.getUint8(6);
-      const n = dv.getUint8(8);
+      st.mode = dv.getUint8(8);
+      const n = dv.getUint8(9);
       st.names.clear();
-      let off = 9;
+      let off = 10;
       for (let i = 0; i < n; i++) {
         const id = dv.getUint8(off), len = dv.getUint8(off + 1);
         st.names.set(id, dec.decode(new Uint8Array(dv.buffer, off + 2, len)));
@@ -142,10 +153,11 @@ function onMessage(dv) {
       }
       const m = dv.getUint8(off++);
       const seen = new Map();
-      for (let i = 0; i < m; i++, off += 5) {
-        const id = dv.getUint8(off), x = unq(dv.getUint16(off + 1, true)), y = unq(dv.getUint16(off + 3, true));
+      for (let i = 0; i < m; i++, off += 6) {
+        const id = dv.getUint8(off), kind = dv.getUint8(off + 1);
+        const x = unq(dv.getUint16(off + 2, true)), y = unq(dv.getUint16(off + 4, true));
         const b = st.bullets.get(id) || { dx: x, dy: y };
-        b.x = x; b.y = y; b.ghost = id >= 128;
+        b.kind = kind; b.x = x; b.y = y; b.ghost = id >= 128;
         seen.set(id, b);
       }
       st.bullets = seen;
@@ -173,7 +185,28 @@ function onMessage(dv) {
       st.corrections++;
       break;
     }
-    case S_AMMO: st.ammo = dv.getUint8(1); updateAmmo(); break;
+    case S_AMMO:
+      st.ammo = dv.getUint8(1);
+      if (dv.byteLength >= 7) {
+        st.ammoCap = dv.getUint8(2);
+        st.ammoCounts = {
+          freeze: dv.getUint8(3),
+          bubble: dv.getUint8(4),
+          ink: dv.getUint8(5),
+          special: dv.getUint8(6),
+        };
+      } else {
+        st.ammoCounts = { freeze: st.ammo, bubble: 0, ink: 0, special: 0 };
+      }
+      updateAmmo();
+      break;
+    case S_BUBBLE:
+      if (dv.getUint8(1)) {
+        st.bubbles.set(dv.getUint8(2), {
+          x: unq(dv.getUint16(3, true)), y: unq(dv.getUint16(5, true)), born: performance.now(),
+        });
+      } else st.bubbles.delete(dv.getUint8(2));
+      break;
     case S_OVER: onOver(dv.getUint8(1)); break;
     case S_PONG: {
       const sent = pings.get(dv.getUint16(1, true));
@@ -187,12 +220,17 @@ function onStart(dv) {
   const secs = dv.getUint16(1, true), k = dv.getUint8(3);
   const f = [];
   for (let i = 0; i < k; i++) f.push(dv.getFloat32(4 + i * 4, true));
-  // Trap settings follow the original ten f32 values in S_START.
-  const [side, unit, playerR, boostSize, itemR, bulletR, hSpd, gSpd, hBoost, gBoost, trapR = 0, slowFactor = 1, trapArm = 0.5, trapLife = 8, trapCooldown = 12, slowDuration = 1.5] = f;
+  // Trap and mode/bubble settings follow the original ten f32 values in S_START.
+  const [side, unit, playerR, boostSize, itemR, bulletR, hSpd, gSpd, hBoost, gBoost,
+    trapR = 0, slowFactor = 1, trapArm = 0.5, trapLife = 8, trapCooldown = 12, slowDuration = 1.5,
+    mode = MODE_EASY, ammoCap = 0, bubbleR = 0, bubbleLife = 3, bubbleSpeedFactor = 0.7] = f;
   st.side = side;
-  st.P = { unit, playerR, boostSize, itemR, bulletR, hSpd, gSpd, hBoost, gBoost, trapR, slowFactor, trapArm, trapLife, trapCooldown, slowDuration };
+  st.mode = Math.round(mode);
+  st.ammoCap = Math.round(ammoCap);
+  st.P = { unit, playerR, boostSize, itemR, bulletR, hSpd, gSpd, hBoost, gBoost,
+    trapR, slowFactor, trapArm, trapLife, trapCooldown, slowDuration, bubbleR, bubbleLife, bubbleSpeedFactor };
   st.walls = WALLS_REL.map(w => w.map(v => v * side));
-  st.players.clear(); st.items.clear(); st.bullets.clear();
+  st.players.clear(); st.items.clear(); st.bullets.clear(); st.bubbles.clear();
   st.traps.clear(); st.trapReady = [true, true]; // reset for the new round
   let off = 4 + k * 4;
   const n = dv.getUint8(off++);
@@ -203,15 +241,27 @@ function onStart(dv) {
     st.players.set(id, { flags, x, y, dx: x, dy: y });
     if (!(flags & F_GHOST)) st.totalHumans++;
   }
-  st.ammo = 0; updateAmmo();
+  st.ammo = 0; st.ammoCounts = { freeze: 0, bubble: 0, ink: 0, special: 0 }; updateAmmo();
   view.panPtr = null;
   cv.style.cursor = '';
   st.endAt = performance.now() + secs * 1000;
   st.playing = true;
   $('result').hidden = true;
   show('game');
-  const ghost = st.players.get(st.me).flags & F_GHOST;
-  $('redBtn').hidden = !!ghost;
+  const ghost = !!(st.players.get(st.me).flags & F_GHOST);
+  $('redBtn').hidden = ghost;
+  const isEasy = st.mode === MODE_EASY, isHard = st.mode === MODE_HARD;
+  $('trapKeyWrap').hidden = !isEasy;
+  $('trapBtn').hidden = !isEasy;
+  $('bubbleKeyWrap').hidden = isEasy;
+  $('bubbleWrap').hidden = isEasy;
+  $('inkKeyWrap').hidden = !isHard;
+  $('inkWrap').hidden = !isHard;
+  $('specialKeyWrap').hidden = !isHard;
+  $('specialWrap').hidden = !isHard;
+  $('ammoSlotWrap').hidden = isEasy;
+  $('specialLabel').textContent = ghost ? '黑洞' : '旋風球';
+  $('specialBtn').textContent = ghost ? '洞' : '風';
   layout();
   banner(ghost ? '巫婆出動！' : '快跑，小朋友！',
     ghost ? '追上並抓住所有小朋友！' : (touch ? '躲開巫婆！按「停」就能亮紅燈' : '躲開巫婆！按 Q 亮紅燈，按 E 發射冰凍子彈'), 3200);
@@ -220,6 +270,7 @@ function onStart(dv) {
 function onOver(winner) {
   st.playing = false;
   st.traps.clear(); // remove remaining trap graphics at round end
+  st.bubbles.clear();
   view.panPtr = null;
   cv.style.cursor = '';
   const me = st.players.get(st.me);
@@ -267,6 +318,12 @@ function renderLobby() {
     list.append(li);
   }
   const isHost = st.me === st.host, n = st.names.size;
+  for (const btn of document.querySelectorAll('.mode-btn')) {
+    const m = Number(btn.dataset.mode);
+    btn.classList.toggle('active', m === st.mode);
+    btn.disabled = !isHost;
+  }
+  $('modeDesc').textContent = MODE_DESCS[st.mode] || '';
   $('startBtn').hidden = !isHost;
   $('botControls').hidden = !isHost;
   $('addBotBtn').disabled = n >= 32;
@@ -288,8 +345,32 @@ function banner(title, sub, ms) {
 }
 
 function updateAmmo() {
-  $('ammo').textContent = $('ammoKeys').textContent = `x${st.ammo}`;
-  $('fireBtn').classList.toggle('empty', st.ammo === 0);
+  const c = st.ammoCounts;
+  const freezeCnt = st.mode === MODE_EASY ? st.ammo : c.freeze;
+  $('ammo').textContent = $('ammoKeys').textContent = `x${freezeCnt}`;
+  $('fireBtn').classList.toggle('empty', freezeCnt === 0);
+  $('bubbleAmmo').textContent = $('bubbleKeys').textContent = `x${c.bubble}`;
+  $('bubbleBtn').classList.toggle('empty', c.bubble === 0);
+  $('inkAmmo').textContent = $('inkKeys').textContent = `x${c.ink}`;
+  $('inkBtn').classList.toggle('empty', c.ink === 0);
+  $('specialAmmo').textContent = $('specialKeys').textContent = `x${c.special}`;
+  $('specialBtn').classList.toggle('empty', c.special === 0);
+  if (st.mode !== MODE_EASY && st.ammoCap > 0) {
+    $('ammoSlotText').textContent = `${st.ammo}/${st.ammoCap}`;
+    const slotsEl = $('ammoSlots');
+    slotsEl.textContent = '';
+    const types = [
+      ...Array(c.freeze).fill('freeze'),
+      ...Array(c.bubble).fill('bubble'),
+      ...Array(c.ink).fill('ink'),
+      ...Array(c.special).fill('special'),
+    ].slice(0, st.ammoCap);
+    for (let i = 0; i < st.ammoCap; i++) {
+      const pip = document.createElement('i');
+      pip.className = 'ammo-pip' + (types[i] ? ` ${types[i]}` : '');
+      slotsEl.append(pip);
+    }
+  }
 }
 
 // ---- input -------------------------------------------------------------------------------
@@ -301,8 +382,16 @@ addEventListener('keydown', e => {
   if (st.screen !== 'game' || e.target.tagName === 'INPUT') return;
   keys.add(e.code);
   if (e.code === 'KeyQ' && !e.repeat) op(C_RED);
-  if (e.code === 'KeyE' && !e.repeat) op(C_SHOOT);
-  if (e.code === 'KeyR' && !e.repeat) requestTrap(); // keyboard trap skill
+  if (e.code === 'KeyE' && !e.repeat) sendShoot(BULLET_FREEZE);
+  if (e.code === 'KeyR' && !e.repeat) {
+    if (st.mode === MODE_EASY) requestTrap();
+    else sendShoot(BULLET_BUBBLE);
+  }
+  if (e.code === 'KeyF' && !e.repeat && st.mode === MODE_HARD) sendShoot(BULLET_INK);
+  if (e.code === 'KeyG' && !e.repeat && st.mode === MODE_HARD) {
+    const me = st.players.get(st.me);
+    sendShoot(me && (me.flags & F_GHOST) ? BULLET_BLACKHOLE : BULLET_TORNADO);
+  }
   if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
 });
 addEventListener('keyup', e => keys.delete(e.code));
@@ -346,7 +435,14 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { keys.clear(); resetStick(); }
 });
 $('redBtn').addEventListener('pointerdown', e => { e.preventDefault(); op(C_RED); });
-$('fireBtn').addEventListener('pointerdown', e => { e.preventDefault(); op(C_SHOOT); });
+$('fireBtn').addEventListener('pointerdown', e => { e.preventDefault(); sendShoot(BULLET_FREEZE); });
+$('bubbleBtn').addEventListener('pointerdown', e => { e.preventDefault(); sendShoot(BULLET_BUBBLE); });
+$('inkBtn').addEventListener('pointerdown', e => { e.preventDefault(); sendShoot(BULLET_INK); });
+$('specialBtn').addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const me = st.players.get(st.me);
+  sendShoot(me && (me.flags & F_GHOST) ? BULLET_BLACKHOLE : BULLET_TORNADO);
+});
 $('trapBtn').addEventListener('pointerdown', e => { e.preventDefault(); requestTrap(); }); // touch trap skill
 
 // Local availability preview; the server still validates each request.
@@ -368,6 +464,7 @@ function trapStatus(me) {
 
 // Send the existing position first, then the one-byte trap request.
 function requestTrap() {
+  if (st.mode !== MODE_EASY) return;
   const me = st.players.get(st.me);
   if (trapStatus(me) !== '可使用') return;
   if (st.posDirty) {  // flush our current position before the placement request
@@ -403,6 +500,9 @@ $('createBtn').addEventListener('click', () => {
   send(buf);
 });
 $('startBtn').addEventListener('click', () => op(C_START));
+for (const btn of document.querySelectorAll('.mode-btn')) {
+  btn.addEventListener('click', () => send(new Uint8Array([C_SET_MODE, Number(btn.dataset.mode)])));
+}
 $('addBotBtn').addEventListener('click', () => op(C_ADD_BOT));
 $('removeBotBtn').addEventListener('click', () => op(C_REMOVE_BOT));
 $('againBtn').addEventListener('click', () => { $('result').hidden = true; renderLobby(); show('lobby'); });
@@ -415,7 +515,7 @@ function speed(flags) {
   if (flags & F_BOOST) return (g ? P.gBoost : P.hBoost) * P.unit; // boost overrides slow
   return (g ? P.gSpd : P.hSpd) * P.unit * (flags & F_SLOW ? P.slowFactor : 1);
 }
-function pushOut(x, y, r) {
+function pushOut(x, y, r, allowBubbles = true) {
   for (const [cx, cy, hx, hy, rr] of st.walls) {
     const qx = Math.min(Math.max(x, cx - hx), cx + hx), qy = Math.min(Math.max(y, cy - hy), cy + hy);
     const dx = x - qx, dy = y - qy, m = r + rr, d2 = dx * dx + dy * dy;
@@ -423,6 +523,23 @@ function pushOut(x, y, r) {
     if (d2 > 1e-12) { const d = Math.sqrt(d2); x = qx + dx / d * m; y = qy + dy / d * m; }
     else if (hx - Math.abs(x - cx) < hy - Math.abs(y - cy)) x = cx + (x >= cx ? 1 : -1) * (hx + m);
     else y = cy + (y >= cy ? 1 : -1) * (hy + m);
+  }
+  if (allowBubbles && st.P.bubbleR > 0 && st.bubbles.size > 0) {
+    const br = st.P.bubbleR;
+    for (const b of st.bubbles.values()) {
+      const dx = x - b.x, dy = y - b.y, m = r + br, d2 = dx * dx + dy * dy;
+      if (d2 >= m * m) continue;
+      if (d2 > 1e-12) { const d = Math.sqrt(d2); x = b.x + dx / d * m; y = b.y + dy / d * m; }
+      else x = b.x + m;
+    }
+    for (const [cx, cy, hx, hy, rr] of st.walls) {
+      const qx = Math.min(Math.max(x, cx - hx), cx + hx), qy = Math.min(Math.max(y, cy - hy), cy + hy);
+      const dx = x - qx, dy = y - qy, m = r + rr, d2 = dx * dx + dy * dy;
+      if (d2 >= m * m) continue;
+      if (d2 > 1e-12) { const d = Math.sqrt(d2); x = qx + dx / d * m; y = qy + dy / d * m; }
+      else if (hx - Math.abs(x - cx) < hy - Math.abs(y - cy)) x = cx + (x >= cx ? 1 : -1) * (hx + m);
+      else y = cy + (y >= cy ? 1 : -1) * (hy + m);
+    }
   }
   return [Math.min(Math.max(x, r), st.side - r), Math.min(Math.max(y, r), st.side - r)];
 }
@@ -436,8 +553,9 @@ function updateSelf(dt, now) {
     if (ix || iy) {
       // small sub-steps so fast boosts slide along walls the same way the server does
       const dist = speed(f) * dt, steps = Math.ceil(dist / st.P.playerR) || 1;
+      const allowBubbles = !(f & F_BOOST);
       let x = me.x, y = me.y;
-      for (let i = 0; i < steps; i++) [x, y] = pushOut(x + ix * dist / steps, y + iy * dist / steps, radius(f));
+      for (let i = 0; i < steps; i++) [x, y] = pushOut(x + ix * dist / steps, y + iy * dist / steps, radius(f), allowBubbles);
       me.x = me.dx = x; me.y = me.dy = y;
       st.posDirty = true;
     }
@@ -886,13 +1004,14 @@ function draw(now) {
   }
   const X = x => ox + (x - camX) * s, Y = y => oy + (y - camY) * s;
   for (const trap of st.traps.values()) drawTrap(X(trap.x), Y(trap.y), st.P.trapR * s, trap, now); // below players
+  for (const bb of st.bubbles.values()) drawBubble(X(bb.x), Y(bb.y), st.P.bubbleR * s, bb, now);
   for (const it of st.items.values()) drawItem(X(it.x), Y(it.y), st.P.itemR * s, it, now);
 
   for (const b of st.bullets.values()) {
     ctx.save();
     ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0;
     const br = Math.max(3 * dpr, st.P.bulletR * s);
-    ctx.fillStyle = b.ghost ? '#78549d' : '#426783';
+    ctx.fillStyle = b.kind === BULLET_BUBBLE ? '#28a9d6' : (b.ghost ? '#78549d' : '#426783');
     ctx.fillRect(X(b.dx)-br, Y(b.dy)-br, br*2, br*2);
     ctx.fillStyle = '#fffdf6'; ctx.fillRect(X(b.dx)-br*.4, Y(b.dy)-br*.4, br*.8, br*.8);
     ctx.restore();
@@ -994,17 +1113,22 @@ function drawMinimap() {
     Math.max(1, Math.round(vs * scale) - 1),
     Math.max(1, Math.round(vs * scale) - 1)
   );
-  // Items: 1 pixel each (speed = yellow, freeze ammo = blue)
+  // Items: 1 pixel each (speed = yellow, freeze ammo = blue, bubble = light blue)
   for (const it of st.items.values()) {
     const ix = Math.min(ms - 1, Math.max(0, Math.round(it.x * scale)));
     const iy = Math.min(ms - 1, Math.max(0, Math.round(it.y * scale)));
-    mctx.fillStyle = it.kind === ITEM_SPEED ? '#e6b822' : '#2b6cb0';
+    mctx.fillStyle = it.kind === ITEM_SPEED ? '#e6b822' : (it.kind === ITEM_BUBBLE ? '#63d2ff' : '#2b6cb0');
     mctx.fillRect(ix, iy, 1, 1);
   }
   // Mark both teams' traps on the minimap.
   for (const trap of st.traps.values()) {
     mctx.fillStyle = trap.ghost ? '#78549d' : '#a56520';
     mctx.fillRect(Math.round(trap.x * scale) - 1, Math.round(trap.y * scale) - 1, 3, 3);
+  }
+  // Mark active bubble barriers as light-blue dots on the minimap.
+  for (const bb of st.bubbles.values()) {
+    mctx.fillStyle = '#5cc8ff';
+    mctx.fillRect(Math.round(bb.x * scale) - 1, Math.round(bb.y * scale) - 1, 3, 3);
   }
   // Players (including bots): 4x4 (16 pixels) with dark border and 2x2 (4 pixels) light center
   const order = [...st.players.entries()].sort((a, b) => (a[0] === st.me) - (b[0] === st.me));
@@ -1035,15 +1159,35 @@ function drawTrap(x, y, r, trap, now) {
   ctx.restore();
 }
 
+function drawBubble(x, y, r, bb, now) {
+  const age = (now - bb.born) / 1000;
+  const pop = Math.min(1, age * 6);
+  const R = Math.max(2, r * pop);
+  ctx.save();
+  ctx.fillStyle = 'rgba(150, 226, 255, 0.42)';
+  ctx.strokeStyle = '#2b7a9b';
+  ctx.lineWidth = Math.max(1.5, R * 0.1);
+  ctx.beginPath();
+  ctx.arc(x, y, R, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+  ctx.lineWidth = Math.max(1, R * 0.08);
+  ctx.beginPath();
+  ctx.arc(x, y, R * 0.68, -Math.PI * 0.82, -Math.PI * 0.38);
+  ctx.stroke();
+  ctx.restore();
+}
+
 function drawItem(x, y, r, it, now) {
   const age = (now - it.born) / 1000;
   const pop = Math.min(1, age * 4), pulse = 1 + 0.07 * Math.sin(now / 180);
   const R = r * pop * pulse;
   ctx.save();
   ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0;
-  ctx.fillStyle = it.kind === ITEM_SPEED ? '#ac812e' : '#426783';
+  ctx.fillStyle = it.kind === ITEM_SPEED ? '#ac812e' : (it.kind === ITEM_BUBBLE ? '#2b7a9b' : '#426783');
   ctx.fillRect(x-R, y-R, R*2, R*2);
-  ctx.fillStyle = it.kind === ITEM_SPEED ? '#f6d778' : '#c2e2e9';
+  ctx.fillStyle = it.kind === ITEM_SPEED ? '#f6d778' : (it.kind === ITEM_BUBBLE ? '#c7f2ff' : '#c2e2e9');
   ctx.fillRect(x-R*.78, y-R*.78, R*1.56, R*1.56);
   ctx.restore();
   if (it.kind === ITEM_SPEED) {   // lightning bolt
@@ -1053,6 +1197,12 @@ function drawItem(x, y, r, it, now) {
     ctx.moveTo(x + 1 * u, y - 7 * u); ctx.lineTo(x - 4 * u, y + 1 * u); ctx.lineTo(x, y + 1 * u);
     ctx.lineTo(x - 1 * u, y + 7 * u); ctx.lineTo(x + 4 * u, y - 1 * u); ctx.lineTo(x, y - 1 * u);
     ctx.closePath(); ctx.fill();
+  } else if (it.kind === ITEM_BUBBLE) {
+    ctx.strokeStyle = '#1c556e';
+    ctx.lineWidth = Math.max(1.5, R * 0.14);
+    ctx.beginPath();
+    ctx.arc(x, y, R * 0.52, 0, Math.PI * 2);
+    ctx.stroke();
   } else drawFlake(x, y, R * 0.65, '#253079', Math.max(1, R * 0.13));
 }
 
@@ -1133,10 +1283,10 @@ function updateHud(now) {
   if (c !== lastCount) $('humanCount').textContent = lastCount = c;
   const me = st.players.get(st.me);
   $('redBtn').classList.toggle('on', !!(me && me.flags & F_RED));
-  const trapState = trapStatus(me); // keep keyboard hint and touch button in sync
+  const trapState = st.mode === MODE_EASY ? trapStatus(me) : '不可使用'; // keep keyboard hint and touch button in sync
   $('trapStatus').textContent = trapState;
   $('trapBtn').textContent = trapState === '可使用' ? '陷阱' : trapState;
-  $('trapBtn').disabled = trapState !== '可使用';
+  $('trapBtn').disabled = st.mode !== MODE_EASY || trapState !== '可使用';
   const spectating = isSpectating();
   $('spectate').hidden = !spectating;
   cv.style.cursor = view.panPtr !== null ? 'grabbing' : (spectating ? 'grab' : '');

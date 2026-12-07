@@ -13,9 +13,15 @@ import struct
 import time
 
 from game import DT, push_out, scaled_walls
-from protocol import (C_CREATE, C_JOIN, C_PING, C_POS, C_RED, C_SHOOT, C_START, F_ALIVE, F_BOOST,
-                      F_FROZEN, F_GHOST, F_RED, F_SLOW, S_AMMO, S_ERROR, S_ITEM, S_OVER, S_PONG, S_ROOM,
+from protocol import (BULLET_BUBBLE, BULLET_FREEZE, C_CREATE, C_JOIN, C_PING, C_POS, C_RED, C_SHOOT, C_START,
+                      F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, F_SLOW,
+                      S_AMMO, S_BUBBLE, S_ERROR, S_ITEM, S_OVER, S_PONG, S_ROOM,
                       S_SETPOS, S_SNAP, S_START, open_ws, pack_name, ws_frame, ws_read)
+
+
+class _BubbleObj:
+    def __init__(self, x, y, r):
+        self.x, self.y, self.r = x, y, r
 
 
 class Bot:
@@ -27,7 +33,10 @@ class Bot:
         self.playing = False
         self.players = {}     # id -> [flags, x, y]
         self.items = {}
+        self.bubbles = {}
+        self.bubble_r = 0.0
         self.ammo = 0
+        self.ammo_counts = {BULLET_FREEZE: 0, BULLET_BUBBLE: 0}
         self.winner = None
         self.bytes_in = 0
         self.msgs_in = 0
@@ -68,7 +77,7 @@ class Bot:
     def handle(self, d):
         op = d[0]
         if op == S_ROOM:
-            self.code, self.me, self.host, _, self.members = struct.unpack_from("<IBBBB", d, 1)
+            self.code, self.me, self.host, _, self.mode, self.members = struct.unpack_from("<IBBBBB", d, 1)
             self.joined.set()
         elif op == S_ERROR:
             print(f"{self.name}: server error {d[1]}")
@@ -79,6 +88,7 @@ class Bot:
             self.side, self.unit, self.r, self.boost_size = f[0], f[1], f[2], f[3]
             self.speeds = f[6:10]
             self.slow_factor = f[11] if k > 11 else 1.0  # S_START slow multiplier
+            self.bubble_r = f[18] if k > 18 else 0.0
             self.walls = scaled_walls(self.side)
             off = 4 + 4 * k
             n = d[off]
@@ -86,7 +96,8 @@ class Bot:
             for i in range(n):
                 pid, fl, x, y = struct.unpack_from("<BBHH", d, off + 1 + i * 6)
                 self.players[pid] = [fl, x / 65535 * self.side, y / 65535 * self.side]
-            self.items, self.ammo, self.winner = {}, 0, None
+            self.items, self.bubbles, self.ammo, self.winner = {}, {}, 0, None
+            self.ammo_counts = {BULLET_FREEZE: 0, BULLET_BUBBLE: 0}
             self.target = None
             self.playing = True
         elif op == S_SNAP:
@@ -109,6 +120,16 @@ class Bot:
                 self.items.pop(d[2], None)
         elif op == S_AMMO:
             self.ammo = d[1]
+            if len(d) >= 7:
+                self.ammo_counts = {BULLET_FREEZE: d[3], BULLET_BUBBLE: d[4]}
+            else:
+                self.ammo_counts = {BULLET_FREEZE: d[1], BULLET_BUBBLE: 0}
+        elif op == S_BUBBLE:
+            if d[1]:
+                bid, x, y = struct.unpack_from("<BHH", d, 2)
+                self.bubbles[bid] = _BubbleObj(x / 65535 * self.side, y / 65535 * self.side, self.bubble_r)
+            else:
+                self.bubbles.pop(d[2], None)
         elif op == S_PONG:
             seq = struct.unpack_from("<H", d, 1)[0]
             if seq in self.ping_sent:
@@ -165,7 +186,10 @@ class Bot:
                         self.target = (random.uniform(0, self.side), random.uniform(0, self.side))
                     goal = self.target
             if self.ammo and foe and dist < 350:
-                self.send(bytes([C_SHOOT]))
+                if self.ammo_counts.get(BULLET_FREEZE, 0) > 0:
+                    self.send(bytes([C_SHOOT, BULLET_FREEZE]))
+                elif self.ammo_counts.get(BULLET_BUBBLE, 0) > 0:
+                    self.send(bytes([C_SHOOT, BULLET_BUBBLE]))
             if goal is None:
                 continue
             dx, dy = goal[0] - x, goal[1] - y
@@ -178,7 +202,8 @@ class Bot:
                 v *= self.slow_factor
             a = math.atan2(dy, dx) + random.uniform(-0.4, 0.4)
             r = self.r * (self.boost_size if boost else 1)
-            nx, ny = push_out(x + math.cos(a) * v, y + math.sin(a) * v, r, self.walls, self.side)
+            active_bubbles = () if boost else tuple(self.bubbles.values())
+            nx, ny = push_out(x + math.cos(a) * v, y + math.sin(a) * v, r, self.walls, self.side, active_bubbles)
             self.players[self.me][1:] = [nx, ny]
             self.send(struct.pack("<BHH", C_POS, round(nx / self.side * 65535), round(ny / self.side * 65535)))
 

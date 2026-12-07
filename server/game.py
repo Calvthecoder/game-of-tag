@@ -7,8 +7,10 @@ import math
 import random
 import struct
 
-from protocol import (F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, F_SLOW,
-                      S_AMMO, S_ITEM, S_SETPOS, S_SNAP, S_START, S_TRAP, S_TRAP_READY)
+from protocol import (BULLET_BLACKHOLE, BULLET_BUBBLE, BULLET_FREEZE, BULLET_INK, BULLET_TORNADO,
+                      F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, F_SLOW,
+                      MODE_EASY, MODE_HARD, MODE_NORMAL,
+                      S_AMMO, S_BUBBLE, S_ITEM, S_SETPOS, S_SNAP, S_START, S_TRAP, S_TRAP_READY)
 
 TICK_HZ = 60
 DT = 1.0 / TICK_HZ
@@ -31,7 +33,23 @@ SLOW_DURATION = 1.5         # seconds of slow after triggering
 MAX_ITEMS = 8               # not in the spec; keeps the map from filling up
 MIN_PLAYERS = 4
 MAX_PLAYERS = 32
-ITEM_SPEED, ITEM_AMMO = 0, 1
+ITEM_SPEED, ITEM_AMMO, ITEM_BUBBLE = 0, 1, 2
+
+# Mode configuration (Easy preserves original behavior)
+MODE_AMMO_CAP = {MODE_EASY: None, MODE_NORMAL: 8, MODE_HARD: 5}
+MODE_MAX_ITEMS = {MODE_EASY: 8, MODE_NORMAL: 12, MODE_HARD: 16}
+MODE_BULLETS = {
+    MODE_EASY: (BULLET_FREEZE,),
+    MODE_NORMAL: (BULLET_FREEZE, BULLET_BUBBLE),
+    MODE_HARD: (BULLET_FREEZE, BULLET_BUBBLE, BULLET_INK, BULLET_TORNADO, BULLET_BLACKHOLE),
+}
+
+# Bubble Barrier (V0.2) adjustable parameters
+BUBBLE_INTERVAL = 15.0      # seconds between bubble ammo spawns
+BUBBLE_LIFE = 3.0           # seconds before a spawned bubble disappears
+BUBBLE_SPEED_FACTOR = 0.7   # fraction of freeze bullet speed
+BUBBLE_MAX_ACTIVE = 4       # max simultaneous bubbles on the arena
+BUBBLE_SIZE_TILES = 1.0     # diameter in 32x32 map tiles (1.0 => radius = side / 64)
 
 # Walls as rounded rectangles in arena fractions: (cx, cy, half_w, half_h, round_r).
 # Decomposed from the 32x32 map layout. Keep in sync with WALLS_REL in client/game.js.
@@ -131,8 +149,8 @@ def scaled_walls(side):
     return [tuple(v * side for v in w) for w in WALLS_REL]
 
 
-def push_out(x, y, r, walls, side):
-    """Move a circle out of every wall and back inside the arena."""
+def push_out(x, y, r, walls, side, bubbles=()):
+    """Move a circle out of every wall, active bubble, and back inside the arena."""
     for cx, cy, hx, hy, rr in walls:
         qx = min(max(x, cx - hx), cx + hx)
         qy = min(max(y, cy - hy), cy + hy)
@@ -148,14 +166,44 @@ def push_out(x, y, r, walls, side):
             x = cx + math.copysign(hx + m, x - cx)
         else:
             y = cy + math.copysign(hy + m, y - cy)
+    for b in bubbles:
+        dx, dy = x - b.x, y - b.y
+        m = r + b.r
+        d2 = dx * dx + dy * dy
+        if d2 >= m * m:
+            continue
+        if d2 > 1e-12:
+            d = math.sqrt(d2)
+            x, y = b.x + dx / d * m, b.y + dy / d * m
+        else:
+            x = b.x + m
+    if bubbles:
+        # Re-check static walls so a bubble never pushes a player into a wall.
+        for cx, cy, hx, hy, rr in walls:
+            qx = min(max(x, cx - hx), cx + hx)
+            qy = min(max(y, cy - hy), cy + hy)
+            dx, dy = x - qx, y - qy
+            m = r + rr
+            d2 = dx * dx + dy * dy
+            if d2 < m * m:
+                if d2 > 1e-12:
+                    d = math.sqrt(d2)
+                    x, y = qx + dx / d * m, qy + dy / d * m
+                elif hx - abs(x - cx) < hy - abs(y - cy):
+                    x = cx + math.copysign(hx + m, x - cx)
+                else:
+                    y = cy + math.copysign(hy + m, y - cy)
     return min(max(x, r), side - r), min(max(y, r), side - r)
 
 
-def hits_wall(x, y, r, walls):
+def hits_wall(x, y, r, walls, bubbles=()):
     for cx, cy, hx, hy, rr in walls:
         dx = x - min(max(x, cx - hx), cx + hx)
         dy = y - min(max(y, cy - hy), cy + hy)
         if dx * dx + dy * dy < (r + rr) ** 2:
+            return True
+    for b in bubbles:
+        if (x - b.x) ** 2 + (y - b.y) ** 2 < (r + b.r) ** 2:
             return True
     return False
 
@@ -174,24 +222,44 @@ class Player:
         self.frozen_until = 0.0
         self.boost_until = 0.0
         self.slow_until = 0.0  # game time at which slow expires
-        self.ammo = 0
+        self.ammo_counts = {
+            BULLET_FREEZE: 0, BULLET_BUBBLE: 0, BULLET_INK: 0,
+            BULLET_TORNADO: 0, BULLET_BLACKHOLE: 0,
+        }
         self.x = self.y = 0.0
         self.face = (0.0, -1.0)
         self.allow = 0.0          # movement budget (world units) for validating client positions
         self.sent = None          # last (flags, qx, qy) broadcast, for delta snapshots
         self.corrected_at = -1.0
 
+    @property
+    def ammo(self):
+        return sum(self.ammo_counts.values())
+
+    @ammo.setter
+    def ammo(self, value):
+        self.ammo_counts[BULLET_FREEZE] = max(0, int(value))
+
 
 class Bullet:
-    def __init__(self, bid, ghost, x, y, vx, vy, target, home_until, die_at):
+    def __init__(self, bid, ghost, x, y, vx, vy, target, home_until, die_at, kind=BULLET_FREEZE):
         self.id = bid
         self.ghost = ghost
+        self.kind = kind
         self.x, self.y, self.vx, self.vy = x, y, vx, vy
         self.target = target
         self.home_until = home_until
         self.die_at = die_at
         self.split = 0
         self.split_at = 0.0
+
+
+class Bubble:
+    """Temporary circular solid barrier spawned by Bubble Barrier bullets."""
+    def __init__(self, bid, x, y, r, die_at):
+        self.id = bid
+        self.x, self.y, self.r = x, y, r
+        self.die_at = die_at
 
 class Trap:
     """A single-use area hazard; its team is also its wire ID (0 or 1)."""
@@ -202,13 +270,17 @@ class Trap:
         self.die_at = t + TRAP_LIFE      # expiration game time
       
 class Game:
-    def __init__(self, members, rng=random):
+    def __init__(self, members, rng=random, mode=MODE_EASY):
         """members: list of (player id, name)."""
         n = len(members)
         self.rng = rng
+        self.mode = mode
+        self.ammo_cap = MODE_AMMO_CAP.get(mode)
+        self.max_items = MODE_MAX_ITEMS.get(mode, MAX_ITEMS)
         self.bal = balance(n)
         self.side = arena_side(n)
         self.walls = scaled_walls(self.side)
+        self.bubble_r = self.side / 32.0 * BUBBLE_SIZE_TILES * 0.5
         self.players = {pid: Player(pid, name) for pid, name in members}
         for pid in rng.sample(list(self.players), ghost_count(n)):
             self.players[pid].ghost = True
@@ -218,13 +290,16 @@ class Game:
         self.t = 0.0
         self.items = {}           # id -> (type, x, y)
         self.bullets = []
+        self.bubbles = {}         # id -> Bubble (insertion order = oldest first)
         self.traps = {}           # bool team -> Trap (at most one per team)
         self.trap_cd_until = {False: 0.0, True: 0.0}  # humans, ghosts -> next ready time
         self._item_id = 0
         self._bullet_id = 0
+        self._bubble_id = 0
         self._had_bullets = False
         self.next_speed = self._period(12, 15)
         self.next_ammo = self._period(6, 8)
+        self.next_bubble = self._period(BUBBLE_INTERVAL, BUBBLE_INTERVAL) if mode != MODE_EASY else 1e9
         self.out = []             # (player id or None for everyone, payload) waiting to be sent
         self.winner = None        # 1 = ghosts, 0 = humans
 
@@ -331,9 +406,12 @@ class Game:
         p.allow = max(0.0, p.allow - dist)
         steps = int(math.hypot(dx, dy) / PLAYER_R) + 1   # sub-steps so a burst can't tunnel through a wall
         r = PLAYER_R   # base size: a client that hasn't heard about its boost yet must not be corrected
+        active_bubbles = () if self.boosted(p) else tuple(self.bubbles.values())
         for _ in range(steps):
             old_x, old_y = p.x, p.y
-            p.x, p.y = push_out(p.x + dx / steps, p.y + dy / steps, r, self.walls, self.side)
+            p.x, p.y = push_out(p.x + dx / steps, p.y + dy / steps, r, self.walls, self.side, active_bubbles)
+            if self.boosted(p):
+                self._break_bubbles(p)
             # Check the entire accepted sub-step, not only the final packet position.
             # Stop the remaining pre-slow movement budget on a hit.
             if self._try_trap(p, old_x, old_y):
@@ -345,17 +423,39 @@ class Game:
         if p and not p.ghost and p.alive and not p.red:
             p.red = True
 
-    def shoot(self, pid):
+    def _send_ammo(self, p):
+        if self.mode == MODE_EASY:
+            self.out.append((p.id, struct.pack("<BB", S_AMMO, min(255, p.ammo))))
+        else:
+            special = p.ammo_counts[BULLET_BLACKHOLE if p.ghost else BULLET_TORNADO]
+            self.out.append((p.id, struct.pack(
+                "<BBBBBBB", S_AMMO, min(255, p.ammo), self.ammo_cap or 0,
+                p.ammo_counts[BULLET_FREEZE], p.ammo_counts[BULLET_BUBBLE],
+                p.ammo_counts[BULLET_INK], special)))
+
+    def shoot(self, pid, kind=BULLET_FREEZE):
         p = self.players.get(pid)
-        if p is None or not p.alive or p.ammo <= 0:
+        if p is None or not p.alive or kind not in MODE_BULLETS.get(self.mode, (BULLET_FREEZE,)):
             return
-        p.ammo -= 1
-        self.out.append((p.id, struct.pack("<BB", S_AMMO, p.ammo)))
+        if p.ammo_counts.get(kind, 0) <= 0:
+            return
+        if kind == BULLET_TORNADO and p.ghost:
+            return
+        if kind == BULLET_BLACKHOLE and not p.ghost:
+            return
+        p.ammo_counts[kind] -= 1
+        self._send_ammo(p)
+        if kind == BULLET_BUBBLE:
+            vx, vy = p.face
+            b = self._new_bullet(p.ghost, p.x, p.y, vx, vy, None, home_until=0.0,
+                                 kind=BULLET_BUBBLE, speed=self.bullet_speed * BUBBLE_SPEED_FACTOR)
+            self.bullets.append(b)
+            return
         targets = self._targets(p.ghost, p.x, p.y)
         vx, vy = p.face
         if targets:
             vx, vy = self._dir_to(p.x, p.y, targets[0])
-        b = self._new_bullet(p.ghost, p.x, p.y, vx, vy, targets[0].id if targets else None)
+        b = self._new_bullet(p.ghost, p.x, p.y, vx, vy, targets[0].id if targets else None, kind=kind)
         if p.ghost:
             humans = sum(1 for h in self.players.values() if not h.ghost and h.alive)
             ghosts = sum(1 for g in self.players.values() if g.ghost and g.alive)
@@ -363,7 +463,9 @@ class Game:
             b.split_at = self.t + BULLET_SPLIT_DELAY
         self.bullets.append(b)
     def place_trap(self, pid):
-        """Validate a one-byte request; use only the server-known position."""
+        """Validate a one-byte request; use only the server-known position (Easy Mode only)."""
+        if self.mode != MODE_EASY:
+            return
         p = self.players.get(pid)
         if self.winner is not None or p is None or not p.alive or p.red or self.frozen(p):
             return
@@ -391,7 +493,7 @@ class Game:
 
     def _try_trap(self, p, old_x=None, old_y=None):
         """Test the enemy trap against a point or the accepted movement segment."""
-        if self.winner is not None or not p.alive or p.red or self.frozen(p) or self.boosted(p) or self.slowed(p):
+        if self.mode != MODE_EASY or self.winner is not None or not p.alive or p.red or self.frozen(p) or self.boosted(p) or self.slowed(p):
             return False
 
         team = not p.ghost  # only enemy traps can trigger
@@ -419,6 +521,8 @@ class Game:
 
     def _update_traps(self):
         """Expire traps, test stationary players and announce finished cooldowns."""
+        if self.mode != MODE_EASY:
+            return
         for team, trap in list(self.traps.items()):
             if self.t >= trap.die_at:
                 self._remove_trap(team)
@@ -447,11 +551,11 @@ class Game:
         d = math.hypot(dx, dy) or 1.0
         return dx / d, dy / d
 
-    def _new_bullet(self, ghost, x, y, dx, dy, target, home_until=None):
+    def _new_bullet(self, ghost, x, y, dx, dy, target, home_until=None, kind=BULLET_FREEZE, speed=None):
         self._bullet_id = (self._bullet_id + 1) & 0x7F
-        s = self.bullet_speed
+        s = self.bullet_speed if speed is None else speed
         return Bullet(self._bullet_id, ghost, x, y, dx * s, dy * s, target,
-                      self.t + BULLET_HOMING if home_until is None else home_until, self.t + BULLET_LIFE)
+                      self.t + BULLET_HOMING if home_until is None else home_until, self.t + BULLET_LIFE, kind=kind)
 
     def _split_bullet(self, b):
         """Ghost bullets split into 3 (or 4), each locking onto a different target."""
@@ -465,10 +569,56 @@ class Game:
             else:   # not enough targets: fan out in straight lines
                 a = base + (i - (b.split - 1) / 2) * 0.35
                 dx, dy, target = math.cos(a), math.sin(a), None
-            nb = self._new_bullet(b.ghost, b.x, b.y, dx, dy, target, b.home_until)
+            nb = self._new_bullet(b.ghost, b.x, b.y, dx, dy, target, b.home_until, kind=b.kind)
             nb.die_at = b.die_at
             parts.append(nb)
         return parts
+
+    def _remove_bubble(self, bid):
+        if self.bubbles.pop(bid, None) is not None:
+            self.out.append((None, struct.pack("<BBB", S_BUBBLE, 0, bid)))
+
+    def _break_bubbles(self, p):
+        pr = self.radius(p)
+        for bid, bb in list(self.bubbles.items()):
+            if (p.x - bb.x) ** 2 + (p.y - bb.y) ** 2 < (pr + bb.r) ** 2:
+                self._remove_bubble(bid)
+
+    def _spawn_bubble(self, hit, b):
+        dx, dy = b.x - hit.x, b.y - hit.y
+        d = math.hypot(dx, dy)
+        if d < 1e-6:
+            dx, dy = -b.vx, -b.vy
+            d = math.hypot(dx, dy) or 1.0
+        nx, ny = dx / d, dy / d
+        bx = hit.x + nx * (PLAYER_R + self.bubble_r + 1.0)
+        by = hit.y + ny * (PLAYER_R + self.bubble_r + 1.0)
+        bx, by = push_out(bx, by, self.bubble_r, self.walls, self.side)
+        while len(self.bubbles) >= BUBBLE_MAX_ACTIVE:
+            oldest = next(iter(self.bubbles))
+            self._remove_bubble(oldest)
+        while self._bubble_id in self.bubbles:
+            self._bubble_id = (self._bubble_id + 1) & 0xFF
+        bid = self._bubble_id
+        self._bubble_id = (self._bubble_id + 1) & 0xFF
+        bb = Bubble(bid, bx, by, self.bubble_r, self.t + BUBBLE_LIFE)
+        self.bubbles[bid] = bb
+        self.out.append((None, struct.pack("<BBBHH", S_BUBBLE, 1, bid, self.q(bx), self.q(by))))
+        # If pushing out of a wall moved the bubble onto a non-boosted player, separate them cleanly.
+        for p in self.players.values():
+            if p.alive and not self.boosted(p):
+                px, py = push_out(p.x, p.y, PLAYER_R, self.walls, self.side, (bb,))
+                if abs(px - p.x) > 1e-3 or abs(py - p.y) > 1e-3:
+                    p.x, p.y = px, py
+                    self._correct(p, force=True)
+
+    def _update_bubbles_state(self):
+        for bid, bb in list(self.bubbles.items()):
+            if self.t >= bb.die_at:
+                self._remove_bubble(bid)
+        for p in self.players.values():
+            if p.alive and self.boosted(p):
+                self._break_bubbles(p)
 
     def _update_bullets(self):
         t = self.t
@@ -480,6 +630,7 @@ class Game:
                 pending.append(b)
         self.bullets = []
         s = self.bullet_speed
+        active_bubbles = tuple(self.bubbles.values())
         for b in pending:
             if b.target is not None and t < b.home_until:
                 tp = self.players.get(b.target)
@@ -489,7 +640,7 @@ class Game:
             b.x += b.vx * DT
             b.y += b.vy * DT
             if (t >= b.die_at or not (0 < b.x < self.side and 0 < b.y < self.side)
-                    or hits_wall(b.x, b.y, BULLET_R, self.walls)):
+                    or hits_wall(b.x, b.y, BULLET_R, self.walls, active_bubbles)):
                 continue
             hit = None
             for p in self.players.values():
@@ -502,13 +653,17 @@ class Game:
             if hit is None:
                 self.bullets.append(b)
             elif not self.boosted(hit):   # spec 2.5: boosted players are immune
-                hit.frozen_until = t + (self.bal["ghost_freeze"] if hit.ghost else self.bal["human_freeze"])
-                self._correct(hit, force=True)
+                if b.kind == BULLET_BUBBLE:
+                    self._spawn_bubble(hit, b)
+                    active_bubbles = tuple(self.bubbles.values())
+                else:
+                    hit.frozen_until = t + (self.bal["ghost_freeze"] if hit.ghost else self.bal["human_freeze"])
+                    self._correct(hit, force=True)
 
     # ---- items ---------------------------------------------------------------------------
 
     def _add_item(self, kind):
-        if len(self.items) >= MAX_ITEMS:
+        if len(self.items) >= self.max_items:
             return
         candidates = [(rx * self.side, ry * self.side) for rx, ry in ITEM_SPAWNS]
         self.rng.shuffle(candidates)
@@ -530,14 +685,20 @@ class Game:
             for p in self.players.values():
                 r = ITEM_R + self.radius(p)
                 if p.alive and not p.red and (p.x - x) ** 2 + (p.y - y) ** 2 < r * r:
+                    if kind != ITEM_SPEED and self.ammo_cap is not None and p.ammo >= self.ammo_cap:
+                        continue
                     del self.items[iid]
                     self.out.append((None, struct.pack("<BBB", S_ITEM, 0, iid)))
                     if kind == ITEM_SPEED:
                         p.boost_until = self.t + (self.bal["ghost_boost_time"] if p.ghost else self.bal["human_boost_time"])
                         p.slow_until = 0.0  # a speed boost immediately clears slow
+                        self._break_bubbles(p)
+                    elif kind == ITEM_BUBBLE:
+                        p.ammo_counts[BULLET_BUBBLE] = min(255, p.ammo_counts[BULLET_BUBBLE] + 1)
+                        self._send_ammo(p)
                     else:
-                        p.ammo = min(255, p.ammo + 1)
-                        self.out.append((p.id, struct.pack("<BB", S_AMMO, p.ammo)))
+                        p.ammo_counts[BULLET_FREEZE] = min(255, p.ammo_counts[BULLET_FREEZE] + 1)
+                        self._send_ammo(p)
                     break
 
     # ---- main tick -----------------------------------------------------------------------
@@ -556,6 +717,10 @@ class Game:
         if self.t >= self.next_ammo:
             self._add_item(ITEM_AMMO)
             self.next_ammo = self._period(6, 8)
+        if self.mode != MODE_EASY and self.t >= self.next_bubble:
+            self._add_item(ITEM_BUBBLE)
+            self.next_bubble = self._period(BUBBLE_INTERVAL, BUBBLE_INTERVAL)
+        self._update_bubbles_state()
         self._update_bullets()
         self._pickups()
         self._update_traps()  # check traps after item pickups, before tag contacts
@@ -593,7 +758,8 @@ class Game:
         b = self.bal
         floats = (self.side, UNIT_SPEED, PLAYER_R, BOOST_SIZE, ITEM_R, BULLET_R,
                   b["human_speed"], b["ghost_speed"], b["human_boost_speed"], b["ghost_boost_speed"],
-                  TRAP_R, SLOW_FACTOR, TRAP_ARM_TIME, TRAP_LIFE, TRAP_COOLDOWN, SLOW_DURATION)  # trap config, f32
+                  TRAP_R, SLOW_FACTOR, TRAP_ARM_TIME, TRAP_LIFE, TRAP_COOLDOWN, SLOW_DURATION,
+                  float(self.mode), float(self.ammo_cap or 0), self.bubble_r, BUBBLE_LIFE, BUBBLE_SPEED_FACTOR)
         head = struct.pack(f"<BHB{len(floats)}f", S_START, GAME_SECONDS, len(floats), *floats)
         return head + bytes([len(self.players)]) + b"".join(self._player_entry(p) for p in self.players.values())
 
@@ -608,5 +774,5 @@ class Game:
         self._had_bullets = bool(self.bullets)
         bullets = self.bullets[:255]
         return (struct.pack("<BB", S_SNAP, len(changed)) + b"".join(changed) + bytes([len(bullets)])
-                + b"".join(struct.pack("<BHH", b.id | (0x80 if b.ghost else 0), self.q(b.x), self.q(b.y))
+                + b"".join(struct.pack("<BBHH", b.id | (0x80 if b.ghost else 0), b.kind, self.q(b.x), self.q(b.y))
                            for b in bullets))

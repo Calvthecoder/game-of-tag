@@ -16,8 +16,9 @@ import traceback
 import game
 from bots import Bot
 from game import DT, MAX_PLAYERS, MIN_PLAYERS, Game
-from protocol import (C_ADD_BOT, C_CREATE, C_JOIN, C_REMOVE_BOT, C_PING, C_POS, C_RED, C_SHOOT, C_START, C_TRAP,
+from protocol import (C_ADD_BOT, C_CREATE, C_JOIN, C_REMOVE_BOT, C_PING, C_POS, C_RED, C_SET_MODE, C_SHOOT, C_START, C_TRAP,
                       E_FULL, E_IN_GAME, E_NEED_PLAYERS, E_NO_ROOM, E_NOT_HOST,
+                      MODE_EASY, MODE_NORMAL, MODE_HARD, BULLET_FREEZE,
                       S_ERROR, S_OVER, S_PONG, S_ROOM, pack_name, read_name, ws_accept, ws_frame, ws_read)
 
 CLIENT_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "client"))
@@ -57,6 +58,7 @@ class Room:
         self.code = code
         self.members = {}   # pid -> (name, Conn)
         self.host = None
+        self.mode = MODE_EASY
         self.game = None
         self.task = None
         self.bots = []      # Bot players this room's host added; they connect like any client
@@ -79,8 +81,8 @@ class Room:
     def send_info(self):
         names = b"".join(bytes([pid]) + pack_name(name) for pid, (name, _) in self.members.items())
         for pid, (_, conn) in self.members.items():
-            conn.send(struct.pack("<BIBBBB", S_ROOM, self.code, pid, self.host, self.game is not None,
-                                  len(self.members)) + names)
+            conn.send(struct.pack("<BIBBBBB", S_ROOM, self.code, pid, self.host, self.game is not None,
+                                  self.mode, len(self.members)) + names)
 
     def add(self, name, conn):
         pid = next(i for i in range(MAX_PLAYERS) if i not in self.members)
@@ -124,7 +126,7 @@ class Room:
         self.game.out.clear()
 
     def start(self):
-        self.game = Game([(pid, name) for pid, (name, _) in self.members.items()])
+        self.game = Game([(pid, name) for pid, (name, _) in self.members.items()], mode=self.mode)
         self.broadcast(self.game.start_message())
         self.task = asyncio.create_task(self.run())
 
@@ -204,6 +206,13 @@ def on_message(conn, data):
         elif room.bots:
             room.bots.pop().close()
         return
+    if op == C_SET_MODE:
+        if room.host != conn.pid:
+            conn.send(bytes([S_ERROR, E_NOT_HOST]))
+        elif g is None and len(data) >= 2 and data[1] in (MODE_EASY, MODE_NORMAL, MODE_HARD):
+            room.mode = data[1]
+            room.send_info()
+        return
     if op == C_START:
         if room.host != conn.pid:
             conn.send(bytes([S_ERROR, E_NOT_HOST]))
@@ -220,7 +229,8 @@ def on_message(conn, data):
     elif op == C_RED:
         g.red_light(conn.pid)
     elif op == C_SHOOT:
-        g.shoot(conn.pid)
+        kind = data[1] if len(data) >= 2 else BULLET_FREEZE
+        g.shoot(conn.pid, kind)
         
     elif op == C_TRAP and len(data) == 1:  # opcode only; no client-supplied coordinates
         g.place_trap(conn.pid)

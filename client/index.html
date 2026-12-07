@@ -55,6 +55,17 @@
     <div class="room-ticket"><p class="ticket-label">把這組號碼分享給朋友</p><p id="roomCode" class="room-code">------</p><p class="hint">同一個 Wi-Fi，開啟遊戲網址就能加入</p></div>
     <div class="roster-heading"><h2>本場小夥伴</h2><span>4 人以上即可出發</span></div>
     <ul id="playerList"></ul>
+    <div id="modeControls" class="mode-controls" role="group" aria-label="遊戲難度選擇">
+      <div class="mode-row">
+        <span class="mode-label">遊戲模式</span>
+        <div class="mode-btns">
+          <button type="button" class="small-btn mode-btn active" data-mode="0">Easy</button>
+          <button type="button" class="small-btn mode-btn" data-mode="1">Normal</button>
+          <button type="button" class="small-btn mode-btn" data-mode="2">Hard</button>
+        </div>
+      </div>
+      <p id="modeDesc" class="mode-desc">原版經典玩法（無彈藥上限）</p>
+    </div>
     <div id="botControls" class="bot-controls"><button id="addBotBtn" class="small-btn">＋ 加入機器人</button><button id="removeBotBtn" class="small-btn">－ 移除機器人</button></div>
     <p id="lobbyMsg" class="msg" role="status" aria-live="polite"></p>
     <button id="startBtn" class="glow-btn">全員就位，出發！ <span aria-hidden="true">→</span></button>
@@ -78,11 +89,27 @@
       <ul id="childRoster" class="status-roster" aria-label="小朋友玩家狀態"></ul>
     </aside>
   </div>
-  <div id="controls" role="group" aria-label="觸控操作：左側移動，右側紅燈、冰凍子彈與減速陷阱"> <!-- touch controls -->
+  <div id="controls" role="group" aria-label="觸控操作：左側移動，右側紅燈、子彈與技能"> <!-- touch controls -->
   <div id="stick" aria-label="移動"><b class="arrow up"></b><b class="arrow down"></b><b class="arrow left"></b><b class="arrow right"></b><div id="knob"></div></div>
-  <div class="actions"><button id="redBtn" aria-label="紅燈">停</button><div class="fire-wrap"><button id="fireBtn" aria-label="發射冰凍子彈"><svg viewBox="-50 -50 100 100" aria-hidden="true"><g id="flake" stroke="#426783" stroke-width="5" stroke-linecap="square" fill="none"><path d="M0-38V38M-33-19 33 19M-33 19 33-19"/><path d="M-9-29 0-20 9-29M-9 29 0 20 9 29M-30-6-21-11-23-21M30 6 21 11 23 21M-30 6-21 11-23 21M30-6 21-11 23-21"/></g></svg></button><span id="ammo" class="ammo">x0</span></div><!-- slow trap button --><button id="trapBtn" aria-label="放置減速陷阱">陷阱</button></div>
+  <div class="actions">
+    <button id="redBtn" aria-label="紅燈">停</button>
+    <div class="fire-wrap"><button id="fireBtn" aria-label="發射冰凍子彈"><svg viewBox="-50 -50 100 100" aria-hidden="true"><g id="flake" stroke="#426783" stroke-width="5" stroke-linecap="square" fill="none"><path d="M0-38V38M-33-19 33 19M-33 19 33-19"/><path d="M-9-29 0-20 9-29M-9 29 0 20 9 29M-30-6-21-11-23-21M30 6 21 11 23 21M-30 6-21 11-23 21M30-6 21-11 23-21"/></g></svg></button><span id="ammo" class="ammo">x0</span></div>
+    <div id="bubbleWrap" class="fire-wrap skill-wrap" hidden><button id="bubbleBtn" class="skill-circle bubble-btn" aria-label="發射泡泡子彈">泡</button><span id="bubbleAmmo" class="ammo">x0</span></div>
+    <div id="inkWrap" class="fire-wrap skill-wrap" hidden><button id="inkBtn" class="skill-circle ink-btn" aria-label="發射漆黑彈">墨</button><span id="inkAmmo" class="ammo">x0</span></div>
+    <div id="specialWrap" class="fire-wrap skill-wrap" hidden><button id="specialBtn" class="skill-circle special-btn" aria-label="發射陣營限定技">技</button><span id="specialAmmo" class="ammo">x0</span></div>
+    <!-- slow trap button --><button id="trapBtn" aria-label="放置減速陷阱">陷阱</button>
   </div>
-  <div id="keys"><span><kbd>WASD</kbd> / <kbd>↑ ↓ ← →</kbd> 移動</span><span><kbd>Q</kbd> 紅燈</span><span><kbd>E</kbd> 冰凍子彈 <span id="ammoKeys" class="ammo">x0</span></span><!-- slow trap keyboard hint --><span><kbd>R</kbd> 減速陷阱 <span id="trapStatus">可使用</span></span></div>
+  </div>
+  <div id="keys">
+    <span><kbd>WASD</kbd> / <kbd>↑ ↓ ← →</kbd> 移動</span>
+    <span><kbd>Q</kbd> 紅燈</span>
+    <span><kbd>E</kbd> 冰凍子彈 <span id="ammoKeys" class="ammo">x0</span></span>
+    <span id="bubbleKeyWrap" hidden><kbd>R</kbd> 泡泡子彈 <span id="bubbleKeys" class="ammo">x0</span></span>
+    <span id="inkKeyWrap" hidden><kbd>F</kbd> 漆黑彈 <span id="inkKeys" class="ammo">x0</span></span>
+    <span id="specialKeyWrap" hidden><kbd>G</kbd> <span id="specialLabel">限定技</span> <span id="specialKeys" class="ammo">x0</span></span>
+    <span id="trapKeyWrap"><!-- slow trap keyboard hint --><kbd>R</kbd> 減速陷阱 <span id="trapStatus">可使用</span></span>
+    <span id="ammoSlotWrap" class="ammo-slot-wrap" hidden>彈藥槽 <span id="ammoSlotText" class="ammo">0/8</span><span id="ammoSlots" class="ammo-slots" aria-label="共用彈藥槽"></span></span>
+  </div>
   <div id="spectate" hidden>被抓到了！拖曳畫面可自由觀戰</div><div id="banner" aria-live="polite"></div>
   <div id="result" hidden><div class="result-card"><span class="eyebrow">ROUND COMPLETE ✦</span><h2 id="resultTitle"></h2><p id="resultSub"></p><button id="againBtn" class="glow-btn">回大廳，再玩一局 ↗</button></div></div>
   <span id="ping"></span>

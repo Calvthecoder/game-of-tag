@@ -17,26 +17,31 @@ C_START = 0x03
 C_PING = 0x04    # [seq u16], echoed back as S_PONG
 C_ADD_BOT = 0x05     # host only, in the lobby
 C_REMOVE_BOT = 0x06  # host only, removes the newest bot
+C_SET_MODE = 0x07    # [mode u8] host only, in the lobby
 C_POS = 0x10     # [x u16][y u16]  own position (client-predicted, server-validated)
 C_RED = 0x11     # enter red light
-C_SHOOT = 0x12   # fire a freeze bullet
+C_SHOOT = 0x12   # [kind u8] (optional; defaults to BULLET_FREEZE) fire a bullet
 C_TRAP = 0x13    # place a slow trap at the server-known player position
 
 # server -> client
-S_ROOM = 0x81    # [room u32][you u8][host u8][playing u8][n u8] n x ([id u8][name_len u8][name])
+S_ROOM = 0x81    # [room u32][you u8][host u8][playing u8][mode u8][n u8] n x ([id u8][name_len u8][name])
 S_ERROR = 0x82   # [code u8]
 S_START = 0x83   # [seconds u16][k u8][k x f32][n u8] n x ([id u8][flags u8][x u16][y u16])
 S_SNAP = 0x84    # [n u8] n x ([id u8][flags u8][x u16][y u16])  only players that changed
-                 # [m u8] m x ([bullet id u8, bit7 = ghost bullet][x u16][y u16])
+                 # [m u8] m x ([bullet id u8, bit7 = ghost bullet][kind u8][x u16][y u16])
 S_ITEM = 0x85    # [1][id u8][type u8][x u16][y u16] spawn | [0][id u8] remove
 S_SETPOS = 0x86  # [x u16][y u16]  server correction of your own position
 S_OVER = 0x87    # [winner u8]  1 = ghosts, 0 = humans
 S_PONG = 0x88    # [seq u16]
-S_AMMO = 0x89    # [count u8]
+S_AMMO = 0x89    # Easy: [count u8] | Normal/Hard: [total u8][cap u8][freeze u8][bubble u8][ink u8][special u8]
 S_TRAP = 0x8A    # [1][team/id u8][x u16][y u16] spawn | [0][team/id u8] remove
 S_TRAP_READY = 0x8B  # [team u8][ready u8], team 0 = humans, 1 = ghosts
+S_BUBBLE = 0x8C  # [1][id u8][x u16][y u16] spawn | [0][id u8] remove
 
 E_NO_ROOM, E_IN_GAME, E_FULL, E_NEED_PLAYERS, E_NOT_HOST = 1, 2, 3, 4, 5
+
+MODE_EASY, MODE_NORMAL, MODE_HARD = 0, 1, 2
+BULLET_FREEZE, BULLET_BUBBLE, BULLET_INK, BULLET_TORNADO, BULLET_BLACKHOLE = 0, 1, 2, 3, 4
 
 # player flag bits (S_START / S_SNAP)
 F_GHOST, F_ALIVE, F_RED, F_FROZEN, F_BOOST, F_SLOW = 1, 2, 4, 8, 16, 32
