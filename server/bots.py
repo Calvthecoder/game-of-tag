@@ -13,8 +13,9 @@ import struct
 import time
 
 from game import DT, push_out, scaled_walls
-from protocol import (BULLET_BUBBLE, BULLET_FREEZE, C_CREATE, C_JOIN, C_PING, C_POS, C_RED, C_SHOOT, C_START,
-                      F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, F_SLOW,
+from protocol import (BULLET_BLACKHOLE, BULLET_BUBBLE, BULLET_FREEZE, BULLET_INK, BULLET_TORNADO,
+                      C_CREATE, C_JOIN, C_PING, C_POS, C_RED, C_SHOOT, C_START,
+                      F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, F_SLOW, F_STUN,
                       S_AMMO, S_BUBBLE, S_ERROR, S_ITEM, S_OVER, S_PONG, S_ROOM,
                       S_SETPOS, S_SNAP, S_START, open_ws, pack_name, ws_frame, ws_read)
 
@@ -121,9 +122,14 @@ class Bot:
         elif op == S_AMMO:
             self.ammo = d[1]
             if len(d) >= 7:
-                self.ammo_counts = {BULLET_FREEZE: d[3], BULLET_BUBBLE: d[4]}
+                ghost = bool(self.players.get(self.me, [0])[0] & F_GHOST)
+                special_key = BULLET_BLACKHOLE if ghost else BULLET_TORNADO
+                self.ammo_counts = {
+                    BULLET_FREEZE: d[3], BULLET_BUBBLE: d[4],
+                    BULLET_INK: d[5], special_key: d[6],
+                }
             else:
-                self.ammo_counts = {BULLET_FREEZE: d[1], BULLET_BUBBLE: 0}
+                self.ammo_counts = {BULLET_FREEZE: d[1], BULLET_BUBBLE: 0, BULLET_INK: 0}
         elif op == S_BUBBLE:
             if d[1]:
                 bid, x, y = struct.unpack_from("<BHH", d, 2)
@@ -162,7 +168,7 @@ class Bot:
             if not self.playing or self.me not in self.players:
                 continue
             fl, x, y = self.players[self.me]
-            if not fl & F_ALIVE or fl & (F_RED | F_FROZEN):
+            if not fl & F_ALIVE or fl & (F_RED | F_FROZEN | F_STUN):
                 continue
             ghost = bool(fl & F_GHOST)
             enemy = (lambda f: f & F_ALIVE and not f & F_GHOST and not f & F_RED) if ghost else \
@@ -188,6 +194,12 @@ class Bot:
             if self.ammo and foe and dist < 350:
                 if self.ammo_counts.get(BULLET_FREEZE, 0) > 0:
                     self.send(bytes([C_SHOOT, BULLET_FREEZE]))
+                elif self.ammo_counts.get(BULLET_INK, 0) > 0:
+                    self.send(bytes([C_SHOOT, BULLET_INK]))
+                elif ghost and self.ammo_counts.get(BULLET_BLACKHOLE, 0) > 0 and dist < 120:
+                    self.send(bytes([C_SHOOT, BULLET_BLACKHOLE]))
+                elif not ghost and self.ammo_counts.get(BULLET_TORNADO, 0) > 0:
+                    self.send(bytes([C_SHOOT, BULLET_TORNADO]))
                 elif self.ammo_counts.get(BULLET_BUBBLE, 0) > 0:
                     self.send(bytes([C_SHOOT, BULLET_BUBBLE]))
             if goal is None:

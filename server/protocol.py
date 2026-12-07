@@ -37,6 +37,8 @@ S_AMMO = 0x89    # Easy: [count u8] | Normal/Hard: [total u8][cap u8][freeze u8]
 S_TRAP = 0x8A    # [1][team/id u8][x u16][y u16] spawn | [0][team/id u8] remove
 S_TRAP_READY = 0x8B  # [team u8][ready u8], team 0 = humans, 1 = ghosts
 S_BUBBLE = 0x8C  # [1][id u8][x u16][y u16] spawn | [0][id u8] remove
+S_BLACKHOLE = 0x8D  # [1][id u8][x u16][y u16] spawn | [0][id u8] remove
+S_TORNADO = 0x8E  # [n u8] n x ([id u8][x u16][y u16]) active tornados
 
 E_NO_ROOM, E_IN_GAME, E_FULL, E_NEED_PLAYERS, E_NOT_HOST = 1, 2, 3, 4, 5
 
@@ -44,7 +46,7 @@ MODE_EASY, MODE_NORMAL, MODE_HARD = 0, 1, 2
 BULLET_FREEZE, BULLET_BUBBLE, BULLET_INK, BULLET_TORNADO, BULLET_BLACKHOLE = 0, 1, 2, 3, 4
 
 # player flag bits (S_START / S_SNAP)
-F_GHOST, F_ALIVE, F_RED, F_FROZEN, F_BOOST, F_SLOW = 1, 2, 4, 8, 16, 32
+F_GHOST, F_ALIVE, F_RED, F_FROZEN, F_BOOST, F_SLOW, F_INK, F_STUN = 1, 2, 4, 8, 16, 32, 64, 128
 
 _WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 

@@ -5,15 +5,16 @@
 
 const C_CREATE = 0x01, C_JOIN = 0x02, C_START = 0x03, C_PING = 0x04, C_ADD_BOT = 0x05, C_REMOVE_BOT = 0x06, C_SET_MODE = 0x07, C_POS = 0x10, C_RED = 0x11, C_SHOOT = 0x12, C_TRAP = 0x13;
 const S_ROOM = 0x81, S_ERROR = 0x82, S_START = 0x83, S_SNAP = 0x84, S_ITEM = 0x85,
-  S_SETPOS = 0x86, S_OVER = 0x87, S_PONG = 0x88, S_AMMO = 0x89, S_TRAP = 0x8A, S_TRAP_READY = 0x8B, S_BUBBLE = 0x8C;
-const F_GHOST = 1, F_ALIVE = 2, F_RED = 4, F_FROZEN = 8, F_BOOST = 16, F_SLOW = 32; // bit 5 = slow
+  S_SETPOS = 0x86, S_OVER = 0x87, S_PONG = 0x88, S_AMMO = 0x89, S_TRAP = 0x8A, S_TRAP_READY = 0x8B,
+  S_BUBBLE = 0x8C, S_BLACKHOLE = 0x8D, S_TORNADO = 0x8E;
+const F_GHOST = 1, F_ALIVE = 2, F_RED = 4, F_FROZEN = 8, F_BOOST = 16, F_SLOW = 32, F_INK = 64, F_STUN = 128;
 const MODE_EASY = 0, MODE_NORMAL = 1, MODE_HARD = 2;
 const BULLET_FREEZE = 0, BULLET_BUBBLE = 1, BULLET_INK = 2, BULLET_TORNADO = 3, BULLET_BLACKHOLE = 4;
-const ITEM_SPEED = 0, ITEM_AMMO = 1, ITEM_BUBBLE = 2;
+const ITEM_SPEED = 0, ITEM_AMMO = 1, ITEM_BUBBLE = 2, ITEM_INK = 3, ITEM_TORNADO = 4, ITEM_BLACKHOLE = 5;
 const MODE_DESCS = {
   0: '原版經典玩法（無彈藥上限）',
   1: '共用 8 格彈藥槽 · 冰凍子彈 ＋ 泡泡子彈',
-  2: '共用 5 格彈藥槽 · 含漆黑彈與陣營限定技（開發預覽）',
+  2: '共用 5 格彈藥槽 · 冰凍/泡泡/漆黑彈 ＋ 旋風球/黑洞',
 };
 const ERRORS = {
   1: '找不到房間，請確認號碼', 2: '這場遊戲已經開始囉', 3: '房間已滿',
@@ -72,6 +73,8 @@ const st = {
   items: new Map(),     // id -> {kind, x, y}
   bullets: new Map(),   // id -> {kind, x, y, dx, dy}
   bubbles: new Map(),   // id -> {x, y, born}
+  blackholes: new Map(), // id -> {x, y, born}
+  tornados: new Map(),  // id -> {x, y, dx, dy}
   traps: new Map(),     // team/id -> {ghost, x, y, born}
   trapReady: [true, true], // team 0 = humans, 1 = ghosts
   ammo: 0, ammoCap: 0, ammoCounts: { freeze: 0, bubble: 0, ink: 0, special: 0 },
@@ -207,6 +210,26 @@ function onMessage(dv) {
         });
       } else st.bubbles.delete(dv.getUint8(2));
       break;
+    case S_BLACKHOLE:
+      if (dv.getUint8(1)) {
+        st.blackholes.set(dv.getUint8(2), {
+          x: unq(dv.getUint16(3, true)), y: unq(dv.getUint16(5, true)), born: performance.now(),
+        });
+      } else st.blackholes.delete(dv.getUint8(2));
+      break;
+    case S_TORNADO: {
+      const cnt = dv.getUint8(1);
+      const seenT = new Map();
+      for (let i = 0, offT = 2; i < cnt; i++, offT += 5) {
+        const id = dv.getUint8(offT);
+        const x = unq(dv.getUint16(offT + 1, true)), y = unq(dv.getUint16(offT + 3, true));
+        const t = st.tornados.get(id) || { dx: x, dy: y };
+        t.x = x; t.y = y;
+        seenT.set(id, t);
+      }
+      st.tornados = seenT;
+      break;
+    }
     case S_OVER: onOver(dv.getUint8(1)); break;
     case S_PONG: {
       const sent = pings.get(dv.getUint16(1, true));
@@ -223,14 +246,16 @@ function onStart(dv) {
   // Trap and mode/bubble settings follow the original ten f32 values in S_START.
   const [side, unit, playerR, boostSize, itemR, bulletR, hSpd, gSpd, hBoost, gBoost,
     trapR = 0, slowFactor = 1, trapArm = 0.5, trapLife = 8, trapCooldown = 12, slowDuration = 1.5,
-    mode = MODE_EASY, ammoCap = 0, bubbleR = 0, bubbleLife = 3, bubbleSpeedFactor = 0.7] = f;
+    mode = MODE_EASY, ammoCap = 0, bubbleR = 0, bubbleLife = 3, bubbleSpeedFactor = 0.7,
+    blackholeR = 72, tornadoR = 24] = f;
   st.side = side;
   st.mode = Math.round(mode);
   st.ammoCap = Math.round(ammoCap);
   st.P = { unit, playerR, boostSize, itemR, bulletR, hSpd, gSpd, hBoost, gBoost,
-    trapR, slowFactor, trapArm, trapLife, trapCooldown, slowDuration, bubbleR, bubbleLife, bubbleSpeedFactor };
+    trapR, slowFactor, trapArm, trapLife, trapCooldown, slowDuration, bubbleR, bubbleLife, bubbleSpeedFactor,
+    blackholeR, tornadoR };
   st.walls = WALLS_REL.map(w => w.map(v => v * side));
-  st.players.clear(); st.items.clear(); st.bullets.clear(); st.bubbles.clear();
+  st.players.clear(); st.items.clear(); st.bullets.clear(); st.bubbles.clear(); st.blackholes.clear(); st.tornados.clear();
   st.traps.clear(); st.trapReady = [true, true]; // reset for the new round
   let off = 4 + k * 4;
   const n = dv.getUint8(off++);
@@ -271,6 +296,8 @@ function onOver(winner) {
   st.playing = false;
   st.traps.clear(); // remove remaining trap graphics at round end
   st.bubbles.clear();
+  st.blackholes.clear();
+  st.tornados.clear();
   view.panPtr = null;
   cv.style.cursor = '';
   const me = st.players.get(st.me);
@@ -548,7 +575,7 @@ function updateSelf(dt, now) {
   const me = st.players.get(st.me);
   if (!me) return;
   const f = me.flags;
-  if (f & F_ALIVE && !(f & (F_RED | F_FROZEN))) {
+  if (f & F_ALIVE && !(f & (F_RED | F_FROZEN | F_STUN))) {
     const [ix, iy] = inputVector();
     if (ix || iy) {
       // small sub-steps so fast boosts slide along walls the same way the server does
@@ -573,6 +600,7 @@ function smooth(dt) {
     p.dx += (p.x - p.dx) * k; p.dy += (p.y - p.dy) * k;
   }
   for (const b of st.bullets.values()) { b.dx += (b.x - b.dx) * kb; b.dy += (b.y - b.dy) * kb; }
+  for (const tr of st.tornados.values()) { tr.dx += (tr.x - tr.dx) * kb; tr.dy += (tr.y - tr.dy) * kb; }
 }
 
 // ---- rendering ---------------------------------------------------------------------------
@@ -1003,6 +1031,7 @@ function draw(now) {
     ctx.drawImage(view.bg, camX * bgScale, camY * bgScale, sw, sw, ox, oy, A, A);
   }
   const X = x => ox + (x - camX) * s, Y = y => oy + (y - camY) * s;
+  for (const bh of st.blackholes.values()) drawBlackHole(X(bh.x), Y(bh.y), st.P.blackholeR * s, bh, now);
   for (const trap of st.traps.values()) drawTrap(X(trap.x), Y(trap.y), st.P.trapR * s, trap, now); // below players
   for (const bb of st.bubbles.values()) drawBubble(X(bb.x), Y(bb.y), st.P.bubbleR * s, bb, now);
   for (const it of st.items.values()) drawItem(X(it.x), Y(it.y), st.P.itemR * s, it, now);
@@ -1011,10 +1040,13 @@ function draw(now) {
     ctx.save();
     ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0;
     const br = Math.max(3 * dpr, st.P.bulletR * s);
-    ctx.fillStyle = b.kind === BULLET_BUBBLE ? '#28a9d6' : (b.ghost ? '#78549d' : '#426783');
+    ctx.fillStyle = b.kind === BULLET_BUBBLE ? '#28a9d6' : (b.kind === BULLET_INK ? '#1d1c24' : (b.ghost ? '#78549d' : '#426783'));
     ctx.fillRect(X(b.dx)-br, Y(b.dy)-br, br*2, br*2);
-    ctx.fillStyle = '#fffdf6'; ctx.fillRect(X(b.dx)-br*.4, Y(b.dy)-br*.4, br*.8, br*.8);
+    ctx.fillStyle = b.kind === BULLET_INK ? '#9e88c2' : '#fffdf6'; ctx.fillRect(X(b.dx)-br*.4, Y(b.dy)-br*.4, br*.8, br*.8);
     ctx.restore();
+  }
+  for (const tr of st.tornados.values()) {
+    drawTornado(X(tr.dx), Y(tr.dy), (st.P.tornadoR || st.P.playerR) * s, now);
   }
 
   const fs = Math.max(11 * dpr, A * 0.021);
@@ -1032,8 +1064,15 @@ function draw(now) {
       drawBoostJet(x, y, r, jet, now, id);
     }
     drawPixelPlayer(x, y, r, ghost, col, now,
-      !(f & (F_RED | F_FROZEN)) && (id === st.me ? inputVector().some(Boolean) : Math.hypot(p.x-p.dx,p.y-p.dy) > .3));
+      !(f & (F_RED | F_FROZEN | F_STUN)) && (id === st.me ? inputVector().some(Boolean) : Math.hypot(p.x-p.dx,p.y-p.dy) > .3));
     if (f & F_FROZEN) drawFlake(x, y, r * 0.55, '#426783', Math.max(1, r * 0.09));
+    if (f & F_STUN) {
+      ctx.save();
+      ctx.strokeStyle = '#f2bf62'; ctx.lineWidth = Math.max(1.5, r * 0.1);
+      const spin = now / 140;
+      ctx.beginPath(); ctx.ellipse(x, y - r * 0.85, r * 0.65, r * 0.22, 0, spin, spin + Math.PI * 1.4); ctx.stroke();
+      ctx.restore();
+    }
     if (f & F_SLOW) { // slow indicator under the player
       ctx.save(); ctx.strokeStyle = '#a56520'; ctx.lineWidth = Math.max(2, r * .13);
       ctx.beginPath(); ctx.ellipse(x, y + r * .72, r, r * .32, 0, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
@@ -1057,8 +1096,31 @@ function draw(now) {
     }
   }
   drawBoundaryCue();
+  const meDraw = st.players.get(st.me);
+  if (meDraw && (meDraw.flags & F_INK) && (meDraw.flags & F_ALIVE)) {
+    drawInkOverlay(ox, oy, A);
+  }
   ctx.restore();
   drawMinimap();
+}
+
+function drawInkOverlay(ox, oy, A) {
+  // Cover ~75% of the center arena area (radius sqrt(0.75 / pi) * A ≈ 0.4886 * A), leaving a faint outer rim.
+  const cx = ox + A / 2, cy = oy + A / 2, r = A * 0.4886;
+  ctx.save();
+  const grad = ctx.createRadialGradient(cx, cy, r * 0.72, cx, cy, r * 1.05);
+  grad.addColorStop(0, 'rgba(18, 17, 24, 0.97)');
+  grad.addColorStop(0.85, 'rgba(22, 20, 30, 0.92)');
+  grad.addColorStop(1, 'rgba(22, 20, 30, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(ox, oy, A, A);
+  ctx.fillStyle = '#121118';
+  for (const [dx, dy, br] of [[-0.22, -0.18, 0.16], [0.24, -0.14, 0.14], [-0.18, 0.22, 0.15], [0.2, 0.21, 0.17]]) {
+    ctx.beginPath();
+    ctx.arc(cx + dx * A, cy + dy * A, br * A, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
 }
 
 function drawBoundaryCue() {
@@ -1113,11 +1175,16 @@ function drawMinimap() {
     Math.max(1, Math.round(vs * scale) - 1),
     Math.max(1, Math.round(vs * scale) - 1)
   );
-  // Items: 1 pixel each (speed = yellow, freeze ammo = blue, bubble = light blue)
+  // Items: 1 pixel each (speed = yellow, freeze = blue, bubble = light blue, ink = dark, tornado = teal, blackhole = purple)
   for (const it of st.items.values()) {
     const ix = Math.min(ms - 1, Math.max(0, Math.round(it.x * scale)));
     const iy = Math.min(ms - 1, Math.max(0, Math.round(it.y * scale)));
-    mctx.fillStyle = it.kind === ITEM_SPEED ? '#e6b822' : (it.kind === ITEM_BUBBLE ? '#63d2ff' : '#2b6cb0');
+    mctx.fillStyle = it.kind === ITEM_SPEED ? '#e6b822'
+      : it.kind === ITEM_BUBBLE ? '#63d2ff'
+      : it.kind === ITEM_INK ? '#22202b'
+      : it.kind === ITEM_TORNADO ? '#2b9e8f'
+      : it.kind === ITEM_BLACKHOLE ? '#6b3d8f'
+      : '#2b6cb0';
     mctx.fillRect(ix, iy, 1, 1);
   }
   // Mark both teams' traps on the minimap.
@@ -1129,6 +1196,10 @@ function drawMinimap() {
   for (const bb of st.bubbles.values()) {
     mctx.fillStyle = '#5cc8ff';
     mctx.fillRect(Math.round(bb.x * scale) - 1, Math.round(bb.y * scale) - 1, 3, 3);
+  }
+  for (const bh of st.blackholes.values()) {
+    mctx.fillStyle = '#4e365f';
+    mctx.fillRect(Math.round(bh.x * scale) - 2, Math.round(bh.y * scale) - 2, 4, 4);
   }
   // Players (including bots): 4x4 (16 pixels) with dark border and 2x2 (4 pixels) light center
   const order = [...st.players.entries()].sort((a, b) => (a[0] === st.me) - (b[0] === st.me));
@@ -1159,6 +1230,49 @@ function drawTrap(x, y, r, trap, now) {
   ctx.restore();
 }
 
+function drawTornado(x, y, r, now) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(43, 158, 143, 0.28)';
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  const spin = now / 90;
+  ctx.strokeStyle = '#165e55';
+  ctx.lineWidth = Math.max(2, r * 0.12);
+  for (let i = 0; i < 3; i++) {
+    const a = spin + i * (Math.PI * 2 / 3);
+    ctx.beginPath();
+    ctx.arc(x, y, r * (0.35 + i * 0.24), a, a + Math.PI * 0.85);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawBlackHole(x, y, r, bh, now) {
+  const age = (now - bh.born) / 1000;
+  const pop = Math.min(1, age * 4);
+  const R = Math.max(4, r * pop);
+  ctx.save();
+  const grad = ctx.createRadialGradient(x, y, R * 0.12, x, y, R);
+  grad.addColorStop(0, 'rgba(22, 10, 34, 0.92)');
+  grad.addColorStop(0.55, 'rgba(92, 48, 138, 0.48)');
+  grad.addColorStop(1, 'rgba(92, 48, 138, 0.06)');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(x, y, R, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(184, 148, 220, 0.75)';
+  ctx.lineWidth = Math.max(1.5, R * 0.04);
+  const spin = now / 280;
+  for (let i = 0; i < 3; i++) {
+    const a = spin + i * (Math.PI * 2 / 3);
+    ctx.beginPath();
+    ctx.arc(x, y, R * (0.35 + i * 0.2), a, a + Math.PI * 0.9);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 function drawBubble(x, y, r, bb, now) {
   const age = (now - bb.born) / 1000;
   const pop = Math.min(1, age * 6);
@@ -1185,9 +1299,19 @@ function drawItem(x, y, r, it, now) {
   const R = r * pop * pulse;
   ctx.save();
   ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0;
-  ctx.fillStyle = it.kind === ITEM_SPEED ? '#ac812e' : (it.kind === ITEM_BUBBLE ? '#2b7a9b' : '#426783');
+  ctx.fillStyle = it.kind === ITEM_SPEED ? '#ac812e'
+    : it.kind === ITEM_BUBBLE ? '#2b7a9b'
+    : it.kind === ITEM_INK ? '#17171f'
+    : it.kind === ITEM_TORNADO ? '#21786d'
+    : it.kind === ITEM_BLACKHOLE ? '#4e365f'
+    : '#426783';
   ctx.fillRect(x-R, y-R, R*2, R*2);
-  ctx.fillStyle = it.kind === ITEM_SPEED ? '#f6d778' : (it.kind === ITEM_BUBBLE ? '#c7f2ff' : '#c2e2e9');
+  ctx.fillStyle = it.kind === ITEM_SPEED ? '#f6d778'
+    : it.kind === ITEM_BUBBLE ? '#c7f2ff'
+    : it.kind === ITEM_INK ? '#454354'
+    : it.kind === ITEM_TORNADO ? '#9ef0e4'
+    : it.kind === ITEM_BLACKHOLE ? '#d9b8f5'
+    : '#c2e2e9';
   ctx.fillRect(x-R*.78, y-R*.78, R*1.56, R*1.56);
   ctx.restore();
   if (it.kind === ITEM_SPEED) {   // lightning bolt
@@ -1203,6 +1327,22 @@ function drawItem(x, y, r, it, now) {
     ctx.beginPath();
     ctx.arc(x, y, R * 0.52, 0, Math.PI * 2);
     ctx.stroke();
+  } else if (it.kind === ITEM_INK) {
+    ctx.fillStyle = '#14131a';
+    ctx.beginPath();
+    ctx.arc(x, y, R * 0.45, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (it.kind === ITEM_TORNADO) {
+    ctx.strokeStyle = '#165e55';
+    ctx.lineWidth = Math.max(1.5, R * 0.12);
+    ctx.beginPath();
+    ctx.arc(x, y, R * 0.48, 0, Math.PI * 1.5);
+    ctx.stroke();
+  } else if (it.kind === ITEM_BLACKHOLE) {
+    ctx.fillStyle = '#2d1a3d';
+    ctx.beginPath();
+    ctx.arc(x, y, R * 0.48, 0, Math.PI * 2);
+    ctx.fill();
   } else drawFlake(x, y, R * 0.65, '#253079', Math.max(1, R * 0.13));
 }
 
@@ -1225,6 +1365,8 @@ function playerStatus(flags) {
   if (flags & F_FROZEN) status.push({ kind: 'frozen', label: '冰凍中' });
   if (flags & F_BOOST) status.push({ kind: 'boost', label: '加速中' });
   if (flags & F_SLOW) status.push({ kind: 'slow', label: '減速中' }); // roster status
+  if (flags & F_INK) status.push({ kind: 'slow', label: '墨汁中' });
+  if (flags & F_STUN) status.push({ kind: 'frozen', label: '眩暈中' });
   if (flags & F_RED) status.push({ kind: 'red', label: '紅燈保護' });
   return status;
 }

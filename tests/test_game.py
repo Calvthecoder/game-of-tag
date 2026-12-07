@@ -18,14 +18,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import game  # noqa: E402
 import server  # noqa: E402
-from game import (BUBBLE_LIFE, BUBBLE_MAX_ACTIVE, ITEM_AMMO, ITEM_BUBBLE, ITEM_SPEED, PLAYER_R, WALLS_REL,  # noqa: E402
+from game import (BLACKHOLE_LIFE, BLACKHOLE_MAX_ACTIVE, BLACKHOLE_R, BUBBLE_LIFE, BUBBLE_MAX_ACTIVE,  # noqa: E402
+                  ITEM_AMMO, ITEM_BLACKHOLE, ITEM_BUBBLE, ITEM_INK, ITEM_SPEED, ITEM_TORNADO,
+                  PLAYER_R, TORNADO_LIFE, WALLS_REL,
                   arena_side, balance, ghost_count, hits_wall, push_out, scaled_walls, Game)
-from protocol import (BULLET_BUBBLE, BULLET_FREEZE, C_ADD_BOT, C_REMOVE_BOT, C_CREATE, C_JOIN, C_POS, C_RED,  # noqa: E402
+from protocol import (BULLET_BLACKHOLE, BULLET_BUBBLE, BULLET_FREEZE, BULLET_INK, BULLET_TORNADO,  # noqa: E402
+                      C_ADD_BOT, C_REMOVE_BOT, C_CREATE, C_JOIN, C_POS, C_RED,
                       C_SET_MODE, C_SHOOT, C_START, C_TRAP, E_IN_GAME, E_NEED_PLAYERS, E_NO_ROOM, E_NOT_HOST,
-                      F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, F_SLOW,
+                      F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_INK, F_RED, F_SLOW, F_STUN,
                       MODE_EASY, MODE_HARD, MODE_NORMAL,
-                      S_AMMO, S_BUBBLE, S_ERROR, S_ITEM, S_OVER, S_ROOM, S_SETPOS, S_SNAP, S_START, S_TRAP,
-                      S_TRAP_READY, open_ws, pack_name, ws_frame, ws_read)
+                      S_AMMO, S_BLACKHOLE, S_BUBBLE, S_ERROR, S_ITEM, S_OVER, S_ROOM, S_SETPOS, S_SNAP,
+                      S_START, S_TORNADO, S_TRAP, S_TRAP_READY, open_ws, pack_name, ws_frame, ws_read)
 
 
 class _BubbleObj:
@@ -49,6 +52,8 @@ class Client:
         self.ammo_counts = {}
         self.items = {}
         self.bubbles = {}
+        self.blackholes = {}
+        self.tornados = {}
         self.bubble_r = 0.0
         self.winner = None
         self.starts = 0
@@ -87,7 +92,7 @@ class Client:
             self.traps, self.trap_ready = {}, [True, True]  # per-round trap state
             self.walls = scaled_walls(self.side)
             off = 4 + 4 * k
-            self.flags, self.seen, self.items, self.bubbles, self.ammo, self.winner = {}, {}, {}, {}, 0, None
+            self.flags, self.seen, self.items, self.bubbles, self.blackholes, self.tornados, self.ammo, self.winner = {}, {}, {}, {}, {}, {}, 0, None
             self.ammo_counts = {}
             for i in range(d[off]):
                 pid, fl, x, y = struct.unpack_from("<BBHH", d, off + 1 + i * 6)
@@ -106,15 +111,30 @@ class Client:
         elif op == S_AMMO:
             self.ammo = d[1]
             if len(d) >= 7:
-                self.ammo_counts = {BULLET_FREEZE: d[3], BULLET_BUBBLE: d[4]}
+                special_key = BULLET_BLACKHOLE if self.ghost else BULLET_TORNADO
+                self.ammo_counts = {
+                    BULLET_FREEZE: d[3], BULLET_BUBBLE: d[4],
+                    BULLET_INK: d[5], special_key: d[6],
+                }
             else:
-                self.ammo_counts = {BULLET_FREEZE: d[1], BULLET_BUBBLE: 0}
+                self.ammo_counts = {BULLET_FREEZE: d[1], BULLET_BUBBLE: 0, BULLET_INK: 0}
         elif op == S_BUBBLE:
             if d[1]:
                 bid, x, y = struct.unpack_from("<BHH", d, 2)
                 self.bubbles[bid] = _BubbleObj(x / 65535 * self.side, y / 65535 * self.side, self.bubble_r)
             else:
                 self.bubbles.pop(d[2], None)
+        elif op == S_BLACKHOLE:
+            if d[1]:
+                bid, x, y = struct.unpack_from("<BHH", d, 2)
+                self.blackholes[bid] = (x / 65535 * self.side, y / 65535 * self.side)
+            else:
+                self.blackholes.pop(d[2], None)
+        elif op == S_TORNADO:
+            self.tornados = {}
+            for i in range(d[1]):
+                tid, x, y = struct.unpack_from("<BHH", d, 2 + i * 5)
+                self.tornados[tid] = (x / 65535 * self.side, y / 65535 * self.side)
         elif op == S_ITEM:
             if d[1]:
                 self.items[d[2]] = d[3]
@@ -557,6 +577,66 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         g.players[h.me].ammo_counts[BULLET_BUBBLE] = 1
         h.send(bytes([C_SHOOT, BULLET_BUBBLE]))
         await until(lambda: all(len(c.bubbles) == 1 for c in cs), what="bubble spawned everywhere")
+
+    async def test_ink_bullet_network_sync_and_immunity(self):
+        cs, room, g, ghosts, humans = await self.started(mode=MODE_HARD)
+        h, ghost = humans[0], ghosts[0]
+        self.place(g, h, 0.4, 0.5)
+        self.place(g, ghost, 0.6, 0.5)
+        g.items[50] = (ITEM_INK, g.players[h.me].x, g.players[h.me].y)
+        await until(lambda: h.ammo_counts.get(BULLET_INK, 0) == 1, what="ink ammo pickup")
+        h.send(bytes([C_SHOOT, BULLET_INK]))
+        await until(lambda: all(c.flags[ghost.me] & F_INK for c in cs), timeout=3, what="ghost inked")
+        # Boosted player is immune to ink
+        g.players[h.me].boost_until = g.t + 5.0
+        g.players[ghost.me].ammo_counts[BULLET_INK] = 1
+        ghost.send(bytes([C_SHOOT, BULLET_INK]))
+        await asyncio.sleep(0.5)
+        self.assertFalse(h.seen[h.me] & F_INK)
+
+    async def test_blackhole_rules_and_network_sync(self):
+        cs, room, g, ghosts, humans = await self.started(mode=MODE_HARD)
+        h, ghost = humans[0], ghosts[0]
+        # Human picks up blackhole item -> clears item, gains 0 ammo
+        self.place(g, h, 0.5, 0.5)
+        g.items[60] = (ITEM_BLACKHOLE, g.players[h.me].x, g.players[h.me].y)
+        await until(lambda: 60 not in g.items, what="human cleared blackhole item")
+        self.assertEqual(g.players[h.me].ammo, 0)
+        # Witch picks up blackhole item and casts at (0.5, 0.5)
+        self.place(g, ghost, 0.5, 0.5)
+        self.place(g, h, 0.56, 0.5)   # 60 units away (> 2*PLAYER_R=48, < BLACKHOLE_R=72)
+        g.items[61] = (ITEM_BLACKHOLE, g.players[ghost.me].x, g.players[ghost.me].y)
+        await until(lambda: ghost.ammo_counts.get(BULLET_BLACKHOLE, 0) == 1, what="witch blackhole pickup")
+        ghost.send(bytes([C_SHOOT, BULLET_BLACKHOLE]))
+        await until(lambda: all(len(c.blackholes) == 1 for c in cs), what="blackhole broadcast")
+        start_x = g.players[h.me].x
+        await asyncio.sleep(0.25)
+        self.assertLess(g.players[h.me].x, start_x)   # pulled toward blackhole center
+        # Max 2 active blackholes (3rd removes oldest)
+        g.players[ghost.me].ammo_counts[BULLET_BLACKHOLE] = 2
+        ghost.send(bytes([C_SHOOT, BULLET_BLACKHOLE]))
+        ghost.send(bytes([C_SHOOT, BULLET_BLACKHOLE]))
+        await until(lambda: len(g.blackholes) == BLACKHOLE_MAX_ACTIVE, what="max 2 blackholes")
+        self.assertEqual(len(g.blackholes), 2)
+
+    async def test_tornado_rules_and_network_sync(self):
+        cs, room, g, ghosts, humans = await self.started(n=9, mode=MODE_HARD)
+        h, g1, g2 = humans[0], ghosts[0], ghosts[1]
+        # Witch picks up tornado item -> clears item, gains 0 ammo
+        self.place(g, g1, 0.5, 0.5)
+        g.items[70] = (ITEM_TORNADO, g.players[g1.me].x, g.players[g1.me].y)
+        await until(lambda: 70 not in g.items, what="witch cleared tornado item")
+        self.assertEqual(g.players[g1.me].ammo, 0)
+        # Human picks up tornado and fires toward g1 & g2 lined up along x-axis
+        self.place(g, h, 0.35, 0.5)
+        self.place(g, g1, 0.45, 0.5)
+        self.place(g, g2, 0.52, 0.5)
+        g.items[71] = (ITEM_TORNADO, g.players[h.me].x, g.players[h.me].y)
+        await until(lambda: h.ammo_counts.get(BULLET_TORNADO, 0) == 1, what="human tornado pickup")
+        h.send(bytes([C_SHOOT, BULLET_TORNADO]))
+        await until(lambda: all(c.flags[g1.me] & F_STUN and c.flags[g2.me] & F_STUN for c in cs),
+                    timeout=3, what="both witches carried and stunned")
+        self.assertGreater(g.players[g1.me].x, 0.45 * g.side + 30)
 
 
 class RulesTest(unittest.TestCase):

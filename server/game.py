@@ -8,9 +8,10 @@ import random
 import struct
 
 from protocol import (BULLET_BLACKHOLE, BULLET_BUBBLE, BULLET_FREEZE, BULLET_INK, BULLET_TORNADO,
-                      F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_RED, F_SLOW,
+                      F_ALIVE, F_BOOST, F_FROZEN, F_GHOST, F_INK, F_RED, F_SLOW, F_STUN,
                       MODE_EASY, MODE_HARD, MODE_NORMAL,
-                      S_AMMO, S_BUBBLE, S_ITEM, S_SETPOS, S_SNAP, S_START, S_TRAP, S_TRAP_READY)
+                      S_AMMO, S_BLACKHOLE, S_BUBBLE, S_ITEM, S_SETPOS, S_SNAP, S_START,
+                      S_TORNADO, S_TRAP, S_TRAP_READY)
 
 TICK_HZ = 60
 DT = 1.0 / TICK_HZ
@@ -33,7 +34,7 @@ SLOW_DURATION = 1.5         # seconds of slow after triggering
 MAX_ITEMS = 8               # not in the spec; keeps the map from filling up
 MIN_PLAYERS = 4
 MAX_PLAYERS = 32
-ITEM_SPEED, ITEM_AMMO, ITEM_BUBBLE = 0, 1, 2
+ITEM_SPEED, ITEM_AMMO, ITEM_BUBBLE, ITEM_INK, ITEM_TORNADO, ITEM_BLACKHOLE = 0, 1, 2, 3, 4, 5
 
 # Mode configuration (Easy preserves original behavior)
 MODE_AMMO_CAP = {MODE_EASY: None, MODE_NORMAL: 8, MODE_HARD: 5}
@@ -50,6 +51,18 @@ BUBBLE_LIFE = 3.0           # seconds before a spawned bubble disappears
 BUBBLE_SPEED_FACTOR = 0.7   # fraction of freeze bullet speed
 BUBBLE_MAX_ACTIVE = 4       # max simultaneous bubbles on the arena
 BUBBLE_SIZE_TILES = 1.0     # diameter in 32x32 map tiles (1.0 => radius = side / 64)
+
+# Hard Mode adjustable parameters
+INK_INTERVAL = (24.0, 30.0)
+BLACKHOLE_INTERVAL = (24.0, 30.0)
+BLACKHOLE_R = 72.0          # diameter 144 world units
+BLACKHOLE_PULL_FACTOR = 1.0 / 3.0   # 33.3% of human base speed
+BLACKHOLE_LIFE = 15.0
+BLACKHOLE_MAX_ACTIVE = 2
+TORNADO_INTERVAL = (9.0, 12.0)
+TORNADO_SPEED_FACTOR = 1.33 # 133% of human base speed
+TORNADO_LIFE = 2.0
+TORNADO_R = PLAYER_R        # capture radius (adjustable)
 
 # Walls as rounded rectangles in arena fractions: (cx, cy, half_w, half_h, round_r).
 # Decomposed from the 32x32 map layout. Keep in sync with WALLS_REL in client/game.js.
@@ -134,6 +147,9 @@ def balance(n):
         "human_boost_time": human_freeze / (human_boost_speed - 1) * k * ((6 + l) / 8),
         "ghost_boost_speed": ghost_boost_speed,
         "ghost_boost_time": ghost_freeze / (ghost_boost_speed - 1),
+        "human_ink": 3 + 6 / l,
+        "ghost_ink": 18 / (1 + 4 / l),
+        "tornado_stun": 3 / (1 + 4 / l),
     }
 
 
@@ -222,6 +238,8 @@ class Player:
         self.frozen_until = 0.0
         self.boost_until = 0.0
         self.slow_until = 0.0  # game time at which slow expires
+        self.ink_until = 0.0   # game time at which ink overlay expires
+        self.stun_until = 0.0  # game time at which tornado stun expires
         self.ammo_counts = {
             BULLET_FREEZE: 0, BULLET_BUBBLE: 0, BULLET_INK: 0,
             BULLET_TORNADO: 0, BULLET_BLACKHOLE: 0,
@@ -261,6 +279,24 @@ class Bubble:
         self.x, self.y, self.r = x, y, r
         self.die_at = die_at
 
+
+class BlackHole:
+    """Witch-only area hazard that pulls non-red, non-boosted humans inward."""
+    def __init__(self, bid, x, y, r, die_at):
+        self.id = bid
+        self.x, self.y, self.r = x, y, r
+        self.die_at = die_at
+
+
+class Tornado:
+    """Human-only straight-line vortex that carries non-boosted witches and stuns them."""
+    def __init__(self, tid, x, y, vx, vy, r, die_at):
+        self.id = tid
+        self.x, self.y, self.vx, self.vy = x, y, vx, vy
+        self.r = r
+        self.die_at = die_at
+        self.captured = set()
+
 class Trap:
     """A single-use area hazard; its team is also its wire ID (0 or 1)."""
     def __init__(self, ghost, x, y, t):
@@ -291,15 +327,23 @@ class Game:
         self.items = {}           # id -> (type, x, y)
         self.bullets = []
         self.bubbles = {}         # id -> Bubble (insertion order = oldest first)
+        self.blackholes = {}      # id -> BlackHole (insertion order = oldest first)
+        self.tornados = []        # list of active Tornado
         self.traps = {}           # bool team -> Trap (at most one per team)
         self.trap_cd_until = {False: 0.0, True: 0.0}  # humans, ghosts -> next ready time
         self._item_id = 0
         self._bullet_id = 0
         self._bubble_id = 0
+        self._bh_id = 0
+        self._tornado_id = 0
         self._had_bullets = False
+        self._had_tornados = False
         self.next_speed = self._period(12, 15)
         self.next_ammo = self._period(6, 8)
         self.next_bubble = self._period(BUBBLE_INTERVAL, BUBBLE_INTERVAL) if mode != MODE_EASY else 1e9
+        self.next_ink = self._period(*INK_INTERVAL) if mode == MODE_HARD else 1e9
+        self.next_blackhole = self._period(*BLACKHOLE_INTERVAL) if mode == MODE_HARD else 1e9
+        self.next_tornado = self._period(*TORNADO_INTERVAL) if mode == MODE_HARD else 1e9
         self.out = []             # (player id or None for everyone, payload) waiting to be sent
         self.winner = None        # 1 = ghosts, 0 = humans
 
@@ -320,6 +364,12 @@ class Game:
     def slowed(self, p):
         """Boosted or eliminated players are never slowed."""
         return p.alive and p.slow_until > self.t and not self.boosted(p)
+
+    def inked(self, p):
+        return p.alive and p.ink_until > self.t and not self.boosted(p)
+
+    def stunned(self, p):
+        return p.alive and p.stun_until > self.t and not self.boosted(p)
       
     def radius(self, p):
         return PLAYER_R * (BOOST_SIZE if self.boosted(p) else 1)
@@ -341,7 +391,8 @@ class Game:
     def flags(self, p):
         return ((F_GHOST if p.ghost else 0) | (F_ALIVE if p.alive else 0) | (F_RED if p.red else 0)
                 | (F_FROZEN if self.frozen(p) else 0) | (F_BOOST if self.boosted(p) else 0)
-                | (F_SLOW if self.slowed(p) else 0))
+                | (F_SLOW if self.slowed(p) else 0) | (F_INK if self.inked(p) else 0)
+                | (F_STUN if self.stunned(p) else 0))
 
     def _touching(self, a, b):
         r = self.radius(a) + self.radius(b)
@@ -392,7 +443,7 @@ class Game:
         p = self.players.get(pid)
         if p is None:
             return
-        if not p.alive or p.red or self.frozen(p):
+        if not p.alive or p.red or self.frozen(p) or self.stunned(p):
             self._correct(p)
             return
         dx, dy = x - p.x, y - p.y
@@ -435,7 +486,7 @@ class Game:
 
     def shoot(self, pid, kind=BULLET_FREEZE):
         p = self.players.get(pid)
-        if p is None or not p.alive or kind not in MODE_BULLETS.get(self.mode, (BULLET_FREEZE,)):
+        if p is None or not p.alive or self.stunned(p) or kind not in MODE_BULLETS.get(self.mode, (BULLET_FREEZE,)):
             return
         if p.ammo_counts.get(kind, 0) <= 0:
             return
@@ -451,15 +502,24 @@ class Game:
                                  kind=BULLET_BUBBLE, speed=self.bullet_speed * BUBBLE_SPEED_FACTOR)
             self.bullets.append(b)
             return
+        if kind == BULLET_BLACKHOLE:
+            self._spawn_blackhole(p.x, p.y)
+            return
+        if kind == BULLET_TORNADO:
+            self._spawn_tornado(p)
+            return
         targets = self._targets(p.ghost, p.x, p.y)
         vx, vy = p.face
         if targets:
             vx, vy = self._dir_to(p.x, p.y, targets[0])
         b = self._new_bullet(p.ghost, p.x, p.y, vx, vy, targets[0].id if targets else None, kind=kind)
         if p.ghost:
-            humans = sum(1 for h in self.players.values() if not h.ghost and h.alive)
-            ghosts = sum(1 for g in self.players.values() if g.ghost and g.alive)
-            b.split = 4 if humans >= 5 * ghosts else 3
+            if kind == BULLET_INK:
+                b.split = 3
+            else:
+                humans = sum(1 for h in self.players.values() if not h.ghost and h.alive)
+                ghosts = sum(1 for g in self.players.values() if g.ghost and g.alive)
+                b.split = 4 if humans >= 5 * ghosts else 3
             b.split_at = self.t + BULLET_SPLIT_DELAY
         self.bullets.append(b)
     def place_trap(self, pid):
@@ -620,6 +680,87 @@ class Game:
             if p.alive and self.boosted(p):
                 self._break_bubbles(p)
 
+    def _remove_blackhole(self, bid):
+        if self.blackholes.pop(bid, None) is not None:
+            self.out.append((None, struct.pack("<BBB", S_BLACKHOLE, 0, bid)))
+
+    def _spawn_blackhole(self, x, y):
+        while len(self.blackholes) >= BLACKHOLE_MAX_ACTIVE:
+            oldest = next(iter(self.blackholes))
+            self._remove_blackhole(oldest)
+        while self._bh_id in self.blackholes:
+            self._bh_id = (self._bh_id + 1) & 0xFF
+        bid = self._bh_id
+        self._bh_id = (self._bh_id + 1) & 0xFF
+        self.blackholes[bid] = BlackHole(bid, x, y, BLACKHOLE_R, self.t + BLACKHOLE_LIFE)
+        self.out.append((None, struct.pack("<BBBHH", S_BLACKHOLE, 1, bid, self.q(x), self.q(y))))
+
+    def _update_blackholes(self):
+        for bid, bh in list(self.blackholes.items()):
+            if self.t >= bh.die_at:
+                self._remove_blackhole(bid)
+        if not self.blackholes:
+            return
+        pull_step = self.bal["human_speed"] * UNIT_SPEED * BLACKHOLE_PULL_FACTOR * DT
+        active_bubbles = tuple(self.bubbles.values())
+        for bh in self.blackholes.values():
+            for p in self.players.values():
+                if p.ghost or not p.alive or p.red or self.boosted(p):
+                    continue
+                dx, dy = bh.x - p.x, bh.y - p.y
+                d = math.hypot(dx, dy)
+                if 1e-3 < d <= bh.r:
+                    step = min(d, pull_step)
+                    nx, ny = push_out(p.x + dx / d * step, p.y + dy / d * step,
+                                      PLAYER_R, self.walls, self.side, active_bubbles)
+                    if abs(nx - p.x) > 1e-4 or abs(ny - p.y) > 1e-4:
+                        p.x, p.y = nx, ny
+                        self._correct(p)
+
+    def _spawn_tornado(self, shooter):
+        targets = self._targets(False, shooter.x, shooter.y)
+        dx, dy = self._dir_to(shooter.x, shooter.y, targets[0]) if targets else shooter.face
+        spd = self.bal["human_speed"] * UNIT_SPEED * TORNADO_SPEED_FACTOR
+        self._tornado_id = (self._tornado_id + 1) & 0xFF
+        self.tornados.append(Tornado(
+            self._tornado_id, shooter.x, shooter.y, dx * spd, dy * spd, TORNADO_R, self.t + TORNADO_LIFE))
+
+    def _update_tornados(self):
+        t = self.t
+        active_bubbles = tuple(self.bubbles.values())
+        surviving = []
+        for tr in self.tornados:
+            tr.x += tr.vx * DT
+            tr.y += tr.vy * DT
+            if (t >= tr.die_at
+                    or not (tr.r < tr.x < self.side - tr.r and tr.r < tr.y < self.side - tr.r)
+                    or hits_wall(tr.x, tr.y, tr.r, self.walls, active_bubbles)):
+                for pid in tr.captured:
+                    wp = self.players.get(pid)
+                    if wp and wp.alive:
+                        self._correct(wp, force=True)
+                continue
+            for p in self.players.values():
+                if not p.ghost or not p.alive or self.boosted(p):
+                    tr.captured.discard(p.id)
+                    continue
+                if p.id not in tr.captured:
+                    r = tr.r + self.radius(p)
+                    if (p.x - tr.x) ** 2 + (p.y - tr.y) ** 2 < r * r:
+                        tr.captured.add(p.id)
+                        self._correct(p, force=True)
+                if p.id in tr.captured:
+                    p.x, p.y = push_out(tr.x, tr.y, PLAYER_R, self.walls, self.side, active_bubbles)
+                    p.stun_until = t + self.bal["tornado_stun"]
+                    self._correct(p)
+            surviving.append(tr)
+        self.tornados = surviving
+        if self.tornados or self._had_tornados:
+            self._had_tornados = bool(self.tornados)
+            ts = self.tornados[:255]
+            self.out.append((None, struct.pack("<BB", S_TORNADO, len(ts)) + b"".join(
+                struct.pack("<BHH", tr.id, self.q(tr.x), self.q(tr.y)) for tr in ts)))
+
     def _update_bullets(self):
         t = self.t
         pending = []
@@ -656,6 +797,8 @@ class Game:
                 if b.kind == BULLET_BUBBLE:
                     self._spawn_bubble(hit, b)
                     active_bubbles = tuple(self.bubbles.values())
+                elif b.kind == BULLET_INK:
+                    hit.ink_until = t + (self.bal["ghost_ink"] if hit.ghost else self.bal["human_ink"])
                 else:
                     hit.frozen_until = t + (self.bal["ghost_freeze"] if hit.ghost else self.bal["human_freeze"])
                     self._correct(hit, force=True)
@@ -684,18 +827,33 @@ class Game:
         for iid, (kind, x, y) in list(self.items.items()):
             for p in self.players.values():
                 r = ITEM_R + self.radius(p)
-                if p.alive and not p.red and (p.x - x) ** 2 + (p.y - y) ** 2 < r * r:
+                if p.alive and not p.red and not self.stunned(p) and (p.x - x) ** 2 + (p.y - y) ** 2 < r * r:
                     if kind != ITEM_SPEED and self.ammo_cap is not None and p.ammo >= self.ammo_cap:
-                        continue
+                        # Enemy-exclusive items can still be cleared by the opposing team without using ammo slots.
+                        if not ((kind == ITEM_BLACKHOLE and not p.ghost) or (kind == ITEM_TORNADO and p.ghost)):
+                            continue
                     del self.items[iid]
                     self.out.append((None, struct.pack("<BBB", S_ITEM, 0, iid)))
                     if kind == ITEM_SPEED:
                         p.boost_until = self.t + (self.bal["ghost_boost_time"] if p.ghost else self.bal["human_boost_time"])
                         p.slow_until = 0.0  # a speed boost immediately clears slow
+                        p.ink_until = 0.0
+                        p.stun_until = 0.0
                         self._break_bubbles(p)
                     elif kind == ITEM_BUBBLE:
                         p.ammo_counts[BULLET_BUBBLE] = min(255, p.ammo_counts[BULLET_BUBBLE] + 1)
                         self._send_ammo(p)
+                    elif kind == ITEM_INK:
+                        p.ammo_counts[BULLET_INK] = min(255, p.ammo_counts[BULLET_INK] + 1)
+                        self._send_ammo(p)
+                    elif kind == ITEM_BLACKHOLE:
+                        if p.ghost:
+                            p.ammo_counts[BULLET_BLACKHOLE] = min(255, p.ammo_counts[BULLET_BLACKHOLE] + 1)
+                            self._send_ammo(p)
+                    elif kind == ITEM_TORNADO:
+                        if not p.ghost:
+                            p.ammo_counts[BULLET_TORNADO] = min(255, p.ammo_counts[BULLET_TORNADO] + 1)
+                            self._send_ammo(p)
                     else:
                         p.ammo_counts[BULLET_FREEZE] = min(255, p.ammo_counts[BULLET_FREEZE] + 1)
                         self._send_ammo(p)
@@ -720,7 +878,18 @@ class Game:
         if self.mode != MODE_EASY and self.t >= self.next_bubble:
             self._add_item(ITEM_BUBBLE)
             self.next_bubble = self._period(BUBBLE_INTERVAL, BUBBLE_INTERVAL)
+        if self.mode == MODE_HARD and self.t >= self.next_ink:
+            self._add_item(ITEM_INK)
+            self.next_ink = self._period(*INK_INTERVAL)
+        if self.mode == MODE_HARD and self.t >= self.next_blackhole:
+            self._add_item(ITEM_BLACKHOLE)
+            self.next_blackhole = self._period(*BLACKHOLE_INTERVAL)
+        if self.mode == MODE_HARD and self.t >= self.next_tornado:
+            self._add_item(ITEM_TORNADO)
+            self.next_tornado = self._period(*TORNADO_INTERVAL)
         self._update_bubbles_state()
+        self._update_blackholes()
+        self._update_tornados()
         self._update_bullets()
         self._pickups()
         self._update_traps()  # check traps after item pickups, before tag contacts
@@ -729,7 +898,7 @@ class Game:
 
     def _touches(self):
         ps = list(self.players.values())
-        ghosts = [g for g in ps if g.ghost and g.alive and not self.frozen(g)]
+        ghosts = [g for g in ps if g.ghost and g.alive and not self.frozen(g) and not self.stunned(g)]
         humans = [h for h in ps if not h.ghost and h.alive]
         for h in humans:   # spec 2.8: red light protects from ghosts
             if not h.red and any(self._touching(g, h) for g in ghosts):
@@ -759,7 +928,8 @@ class Game:
         floats = (self.side, UNIT_SPEED, PLAYER_R, BOOST_SIZE, ITEM_R, BULLET_R,
                   b["human_speed"], b["ghost_speed"], b["human_boost_speed"], b["ghost_boost_speed"],
                   TRAP_R, SLOW_FACTOR, TRAP_ARM_TIME, TRAP_LIFE, TRAP_COOLDOWN, SLOW_DURATION,
-                  float(self.mode), float(self.ammo_cap or 0), self.bubble_r, BUBBLE_LIFE, BUBBLE_SPEED_FACTOR)
+                  float(self.mode), float(self.ammo_cap or 0), self.bubble_r, BUBBLE_LIFE, BUBBLE_SPEED_FACTOR,
+                  BLACKHOLE_R, TORNADO_R)
         head = struct.pack(f"<BHB{len(floats)}f", S_START, GAME_SECONDS, len(floats), *floats)
         return head + bytes([len(self.players)]) + b"".join(self._player_entry(p) for p in self.players.values())
 
