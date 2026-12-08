@@ -95,7 +95,7 @@ If the round ends while the seat is reserved, the player returns to the same roo
 - Improved **bot navigation and item selection** with A* routing and clearance for different body sizes. Fixed an error that stopped child bots when items spawned and weighted item choices by travel distance, ammo and slowdown.
 - Added the **computer networks demo and end-to-end tests**. The panel displays application-layer RTT and measures recovery time and payload size in demo mode. Tests cover seat recovery, expiration, room exit, and bots navigating around walls to collect items.
 
-- **Pei-Chun Wu (Eva)**
+**Pei-Chun Wu (Eva)**
 
 - Designed the **room settings protocol and server broadcast**. Implemented `C_SETTINGS` and `S_SETTINGS` along with server-side validation, broadcasting state updates over TCP to keep every client synchronized.
 - Built the **lobby settings interface**. Only the room host can edit the configuration, while guests see the synchronized, read-only state in real time.
@@ -216,7 +216,7 @@ python3 server/server.py --seconds 30 # 使用較短的回合進行測試
 - 改進 **Bot 的 A* 尋路與道具選擇**，依地圖牆面與角色大小繞路，修正小朋友 Bot 在道具出現後停止移動的錯誤，並依行走距離、彈藥和減速狀態評估道具。
 - 加入 **計算機網路展示與端對端測試**，在面板呈現應用層 RTT，並在展示模式下量測重連耗時與補同步資料量。測試涵蓋席位恢復、逾期、退房及 Bot 繞牆撿道具。
 
-- **吳沛純 (Eva)**
+**吳沛純 (Eva)**
 
 - 設計**房間設定協定與伺服器廣播機制**。實作 `C_SETTINGS` 與 `S_SETTINGS` 協定及伺服器端驗證，並透過 TCP 廣播狀態更新，確保所有用戶端保持同步。
 - 建立**大廳設定介面**。僅限房主能夠編輯房間設定，訪客則可即時檢視同步的唯讀狀態。
